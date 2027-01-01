@@ -6,39 +6,41 @@ import {
   DEFAULT_SLOT_DURATION_MS,
 } from '../core/modem.ts';
 import { EncodedMessage } from '../core/protocol.ts';
-import { TOTAL_ZONES, ZONES } from '../core/zones.ts';
+import { TOTAL_ZONES } from '../core/zones.ts';
 
 /**
- * Apple Quick Start-Faithful Ultra-Fine WebGL2 3D Particle Cloud Renderer
+ * Apple Quick Start-Faithful 3D Fluid Curl-Flow Particle Cloud Renderer (v3)
  *
- * Visual fidelity matches Apple's official Quick Start particle orb:
- * - ~24,000 ultra-fine crystalline micro-particles (0.9..2.6 CSS px), NOT chunky dots.
- * - Area-proportional uniform density across contiguous polar zones (0.00..0.96):
- *   ZERO visible concentric rings, ZERO hollow center, ZERO geometric borders.
- * - Pure monochrome luminous Apple Sky-Blue (#4A9CFF <-> #92D2FF) with micro-crystalline
- *   ice-blue / faint periwinkle glints and a delicate powdery outer mist halo (0.90..1.24).
- * - Carrier particles stay strictly bounded inside their polar zones (zero shot-noise flux),
- *   using Canvas 2D-aligned (+Y down / clockwise theta) projection.
+ * Fundamental redesign eliminating ALL propeller-like regularity, jerks, and zone seams:
+ * 1. Motion Decoupled from Data Zones:
+ *    All 24,000 ultra-fine micro-particles flow 100% FREELY across the 3D sphere along a
+ *    divergence-free, non-periodic 3D curl-noise advection field (2-step RK2 midpoint)
+ *    with staggered random 6..10s lifetimes and smooth sin(age * PI) fade-in/fade-out.
+ *    Zero circular spinning, zero pie-slice trapping, zero standing-wave jiggling!
+ * 2. Smooth Position-Evaluated Modulation Field M(u, v, t):
+ *    Each particle samples the continuous C1-smooth bilinearly blended 28-zone field at
+ *    its CURRENT projected screen coordinate (u, v) — zero sharp radial spokes or ring lines!
+ * 3. Pure Iso-Luminant Apple Sky-Blue (#8AAEFF <-> #4AB9FA, ΔY = -0.0016) with ZERO
+ *    alpha pulsing and pure sinusoidal temporal modulation (zero flicker, zero snaps!).
  */
 
 export interface OrbRenderOptions {
   theme: 'light' | 'dark';
   chromaDepth: number;      // 0..1 (default 1.0)
-  lumAssist: number;        // 0..0.04
+  lumAssist: number;        // 0..0.04 (default 0.0)
   slotDurationMs: number;   // default 200 ms (5 slots/sec)
   reducedMotion: boolean;
 }
 
-const TARGET_CARRIER_COUNT = 16000;
-const DECORATIVE_COUNT = 8000;
+const TOTAL_PARTICLES = 24000;
 
 const VERTEX_SHADER_SRC = `#version 300 es
 precision highp float;
 
-// Per-particle attributes
-in vec4 aPolar;     // x: baseR, y: baseTheta, z: depthZ (-1..1), w: zoneId (-1 for decorative)
-in vec4 aParams;    // x: rMin, y: rMax, z: thetaWidth, w: seed (0..1)
-in vec3 aStyle;     // x: baseSize, y: baseAlpha, z: shimmerTint (-1..1)
+// Per-particle attributes (pure 3D sphere points — NO zoneId binding!)
+in vec3 aHomePos;   // 3D point inside/around unit sphere (r in 0..1.25)
+in vec3 aLife;      // x: phaseOffset (0..1), y: cycleDurationSec (6..10), z: flowScale (0.7..1.3)
+in vec3 aStyle;     // x: baseSize (0.9..2.5), y: baseAlpha, z: shimmerTint (-1..1)
 
 uniform float uTime;
 uniform float uDpr;
@@ -51,82 +53,136 @@ uniform float uZoneMod[28];
 out vec3 vColor;
 out float vAlpha;
 
-const vec3 COL_BLUE_HIGH = vec3(${COLOR_BLUE_RGB[0].toFixed(4)}, ${COLOR_BLUE_RGB[1].toFixed(4)}, ${COLOR_BLUE_RGB[2].toFixed(4)});
-const vec3 COL_BLUE_LOW  = vec3(${COLOR_CYAN_RGB[0].toFixed(4)}, ${COLOR_CYAN_RGB[1].toFixed(4)}, ${COLOR_CYAN_RGB[2].toFixed(4)});
+const float PI = 3.14159265359;
+const float TWO_PI = 6.28318530718;
+const vec3 COL_BLUE_1 = vec3(${COLOR_BLUE_RGB[0].toFixed(4)}, ${COLOR_BLUE_RGB[1].toFixed(4)}, ${COLOR_BLUE_RGB[2].toFixed(4)});
+const vec3 COL_BLUE_2 = vec3(${COLOR_CYAN_RGB[0].toFixed(4)}, ${COLOR_CYAN_RGB[1].toFixed(4)}, ${COLOR_CYAN_RGB[2].toFixed(4)});
+
+// Smooth, non-periodic, incommensurate 3D fluid curl velocity field (ZERO circular symmetry!)
+vec3 fluidVelocity(vec3 p, float t) {
+  vec3 q1 = p * 2.13 + vec3(t * 0.16, -t * 0.13, t * 0.11);
+  vec3 q2 = p.yzx * 3.41 + vec3(-t * 0.14, t * 0.18, -t * 0.09);
+
+  vec3 v1 = vec3(
+    sin(q1.y * 1.07 + 0.4) * cos(q1.z * 0.93 - 0.8) - cos(q1.z * 1.13) * sin(q1.x * 0.89),
+    sin(q1.z * 1.03 - 1.1) * cos(q1.x * 0.97 + 0.5) - cos(q1.x * 1.19) * sin(q1.y * 0.91),
+    sin(q1.x * 0.95 + 1.7) * cos(q1.y * 1.09 - 0.3) - cos(q1.y * 1.11) * sin(q1.z * 0.96)
+  );
+  vec3 v2 = vec3(
+    cos(q2.y + 1.3) * sin(q2.z - 0.7),
+    cos(q2.z + 2.1) * sin(q2.x + 0.5),
+    cos(q2.x - 1.7) * sin(q2.y + 1.1)
+  );
+
+  // Subtle slowly wandering global 3D oceanic current (axis itself drifts gently!)
+  vec3 axis = normalize(vec3(
+    0.34 + 0.18 * sin(t * 0.07),
+    0.82 + 0.12 * cos(t * 0.053),
+    0.45 + 0.16 * sin(t * 0.061 + 1.2)
+  ));
+  vec3 current = cross(axis, p) * 0.16;
+
+  return (v1 * 0.115 + v2 * 0.052 + current) * 0.46;
+}
+
+// Smooth bilinearly blended lookup on a single ring (zero sharp sector edges!)
+float sampleRingSmooth(int ringOffset, int sectorCount, float theta) {
+  float fCount = float(sectorCount);
+  float stepAng = TWO_PI / fCount;
+  // Sector s is centered at s * stepAng
+  float sCont = mod(theta, TWO_PI) / stepAng;
+  int s0 = int(floor(sCont)) % sectorCount;
+  int s1 = (s0 + 1) % sectorCount;
+  float frac = fract(sCont);
+  // Flat core in middle 50% of each sector, smooth cosine blend across boundary
+  float w = smoothstep(0.28, 0.72, frac);
+  float m0 = uZoneMod[ringOffset + s0];
+  float m1 = uZoneMod[ringOffset + s1];
+  return mix(m0, m1, w);
+}
+
+// Continuous C1-smooth spatial modulation field M(u, v) over canonical disk (r <= 1.0)
+float sampleModField(vec2 uv) {
+  float r = length(uv);
+  if (r > 1.04) return 0.0;
+  float theta = atan(uv.y, uv.x);
+  if (theta < 0.0) theta += TWO_PI;
+
+  float m0 = sampleRingSmooth(0, 4, theta);
+  float m1 = sampleRingSmooth(4, 12, theta);
+  float m2 = sampleRingSmooth(16, 12, theta);
+
+  // Smooth radial crossfade across Ring 0 (0..0.38), Ring 1 (0.38..0.68), Ring 2 (0.68..0.96)
+  float b01 = smoothstep(0.34, 0.42, r);
+  float b12 = smoothstep(0.64, 0.72, r);
+  float m = mix(mix(m0, m1, b01), m2, b12);
+
+  // Smoothly fade modulation to 0 at singular origin and outer powdery halo
+  float coreFade = smoothstep(0.02, 0.08, r);
+  float outerFade = 1.0 - smoothstep(0.92, 1.02, r);
+  return m * coreFade * outerFade;
+}
 
 void main() {
-  float baseR = aPolar.x;
-  float baseTheta = aPolar.y;
-  float depthZ = aPolar.z;
-  int zoneId = int(aPolar.w + 0.5);
-
-  float rMin = aParams.x;
-  float rMax = aParams.y;
-  float thetaW = aParams.z;
-  float seed = aParams.w;
-
   float motionScale = uReducedMotion > 0.5 ? 0.0 : 1.0;
-  float phase = seed * 6.2831853;
-  float phase2 = fract(seed * 13.37) * 6.2831853;
 
-  float r = baseR;
-  float theta = baseTheta;
-  float z = depthZ;
-  float modVal = 0.0;
+  // Staggered continuous lifetime envelope (zero pops, zero global cycle!)
+  float phaseOffset = aLife.x;
+  float cycleSec = aLife.y;
+  float flowMul = aLife.z;
+  float age = fract(uTime / cycleSec + phaseOffset);
+  float lifeAlpha = motionScale > 0.5 ? sin(age * PI) : 1.0;
+  float dt = (age - 0.5) * cycleSec * motionScale * flowMul;
 
-  if (zoneId >= 0 && zoneId < 28) {
-    // Carrier micro-particles: organic fine-grained 3D shimmer strictly bounded inside zone
-    float rSpan = (rMax - rMin) * 0.5;
-    float rMid = 0.5 * (rMin + rMax);
-    float dr = sin(uTime * 1.15 + phase + baseTheta * 2.0) * rSpan * 0.32 * motionScale;
-    float dTheta = cos(uTime * 0.95 + phase2 + baseR * 6.0) * (thetaW * 0.24) * motionScale;
+  // 2-step RK2 midpoint advection along 3D fluid curl field
+  vec3 p = aHomePos;
+  if (motionScale > 0.5) {
+    float h = dt * 0.5;
+    vec3 k1 = fluidVelocity(p, uTime);
+    vec3 k2 = fluidVelocity(p + k1 * (h * 0.5), uTime);
+    p += k2 * h;
+    vec3 k3 = fluidVelocity(p, uTime);
+    vec3 k4 = fluidVelocity(p + k3 * (h * 0.5), uTime);
+    p += k4 * h;
 
-    r = clamp(rMid + (baseR - rMid) * 0.86 + dr, rMin + 0.004, rMax - 0.004);
-    theta = baseTheta + dTheta;
-    z = sin(uTime * 0.85 + phase) * 0.45 * motionScale + depthZ * 0.55;
-    modVal = uZoneMod[zoneId];
-  } else {
-    // Decorative mist & outer halo: gentle Apple-style spherical drift
-    float angSpeed = (0.18 + 0.16 * fract(seed * 7.13)) * (seed > 0.5 ? 1.0 : -0.78);
-    theta = baseTheta + uTime * angSpeed * motionScale;
-    float wave = sin(uTime * 0.85 + phase + theta * 3.0) * 0.032 * motionScale;
-    r = max(0.0, baseR + wave);
-    z = sin(uTime * 0.72 + phase2) * 0.65 * motionScale + depthZ * 0.35;
+    // Softly keep particles from escaping far outside the misty sphere silhouette
+    float r3 = length(p);
+    float r0 = length(aHomePos);
+    if (r3 > 0.001) {
+      float targetR = mix(r3, r0, 0.45);
+      p *= (targetR / r3);
+    }
   }
 
-  // Negate Y so WebGL clip space (+Y up) renders theta clockwise, matching Canvas 2D / camera (+Y down)
-  float persp = 1.0 / (2.9 - z * 0.42);
-  float projScale = 2.60 * persp;
-  vec2 pos = vec2(cos(theta), -sin(theta)) * r * projScale;
+  // Subtle 3D spherical perspective projection (gives living glass-orb depth!)
+  float persp = 1.0 / (3.2 - p.z * 0.42);
+  vec2 canonicalUv = p.xy * (3.44 * persp);
 
-  if (zoneId >= 0) {
-    // Strictly lock carrier radial mapping to canonical disk (0.78 scale leaves room for misty halo)
-    pos = vec2(cos(theta), -sin(theta)) * r * 0.78;
-  } else {
-    pos *= 0.78;
-  }
+  // Negate Y so WebGL clip space (+Y up) matches Canvas 2D / camera (+Y down, clockwise theta)
+  vec2 clipPos = vec2(canonicalUv.x, -canonicalUv.y) * 0.70;
+  gl_Position = vec4(clipPos, 0.0, 1.0);
 
-  gl_Position = vec4(pos, 0.0, 1.0);
+  // Evaluate C1-smooth spatial modulation field at the particle's CURRENT 2D position!
+  float modVal = sampleModField(canonicalUv);
 
-  // Pure monochrome Apple Sky-Blue modulation (#4A9CFF <-> #92D2FF)
+  // Pure iso-luminant Apple Sky-Blue modulation (#8AAEFF <-> #4AB9FA, ΔY = -0.0016)
   float t = clamp(0.5 + 0.5 * modVal * uChromaDepth, 0.0, 1.0);
-  vec3 col = mix(COL_BLUE_LOW, COL_BLUE_HIGH, t);
+  vec3 col = mix(COL_BLUE_2, COL_BLUE_1, t);
 
-  // Subtle crystalline ice-blue / periwinkle micro-glint per particle (zero green/teal shift)
+  // Delicate crystalline sky-blue / ice-white micro-sparkle per particle
   float glint = aStyle.z;
   col.r = clamp(col.r + glint * 0.075, 0.0, 1.0);
-  col.g = clamp(col.g + glint * 0.035, 0.0, 1.0);
+  col.g = clamp(col.g + glint * 0.055, 0.0, 1.0);
   col.b = clamp(col.b + abs(glint) * 0.04, 0.0, 1.0);
   col = min(vec3(1.0), col * (1.0 + modVal * uLumAssist));
 
-  // Gentle depth & modulation-coupled micro-alpha (reinforces monochrome blue-excess signal)
-  float depthFactor = 0.76 + 0.24 * (z * 0.5 + 0.5);
-  float alphaMod = zoneId >= 0 ? (1.0 + 0.14 * modVal * uChromaDepth) : 1.0;
+  // Depth hierarchy & silky lifetime fade (ZERO modulation alpha pulsing!)
+  float depthFactor = 0.68 + 0.32 * clamp(p.z * 0.5 + 0.5, 0.0, 1.0);
   vColor = col;
-  vAlpha = clamp(aStyle.y * depthFactor * alphaMod, 0.04, 0.96);
+  vAlpha = clamp(aStyle.y * depthFactor * lifeAlpha, 0.0, 0.92);
 
-  float sizePx = aStyle.x * (uCanvasSize / 320.0) * uDpr * (0.85 + 0.30 * (z * 0.5 + 0.5));
-  gl_PointSize = max(1.1, sizePx);
+  float sizePx = aStyle.x * (uCanvasSize / 320.0) * uDpr * (0.82 + 0.34 * clamp(p.z * 0.5 + 0.5, 0.0, 1.0));
+  gl_PointSize = max(1.05, sizePx);
 }
 `;
 
@@ -142,7 +198,6 @@ void main() {
   float dist2 = dot(d, d);
   if (dist2 > 0.25) discard;
 
-  // Crisp crystalline sand grain falloff (Apple Quick Start micro-speckle aesthetic)
   float falloff = smoothstep(0.25, 0.05, dist2);
   float alpha = vAlpha * falloff;
   fragColor = vec4(vColor * alpha, alpha);
@@ -177,7 +232,6 @@ export class ParticleOrbRenderer {
   private gl: WebGL2RenderingContext;
   private program: WebGLProgram;
   private vao: WebGLVertexArrayObject;
-  private totalParticles = 0;
   private uniforms: {
     uTime: WebGLUniformLocation | null;
     uDpr: WebGLUniformLocation | null;
@@ -245,95 +299,46 @@ export class ParticleOrbRenderer {
     const gl = this.gl;
     const rand = mulberry32(20270102);
 
-    // Compute exact area-proportional particle counts per zone so density is 100% uniform (zero rings!)
-    const zoneAreas = ZONES.map((z) => 0.5 * (z.rMax * z.rMax - z.rMin * z.rMin) * z.thetaWidth);
-    const totalArea = zoneAreas.reduce((a, b) => a + b, 0);
-    const zoneCounts = zoneAreas.map((area) => Math.max(120, Math.round((area / totalArea) * TARGET_CARRIER_COUNT)));
-    const carrierTotal = zoneCounts.reduce((a, b) => a + b, 0);
-    this.totalParticles = carrierTotal + DECORATIVE_COUNT;
+    const aHomePos = new Float32Array(TOTAL_PARTICLES * 3);
+    const aLife = new Float32Array(TOTAL_PARTICLES * 3);
+    const aStyle = new Float32Array(TOTAL_PARTICLES * 3);
 
-    const aPolar = new Float32Array(this.totalParticles * 4);
-    const aParams = new Float32Array(this.totalParticles * 4);
-    const aStyle = new Float32Array(this.totalParticles * 3);
-
-    let pIdx = 0;
-
-    // 1. Carrier Layer (~16,000 ultra-fine crystalline micro-particles, uniform density)
-    for (let zi = 0; zi < ZONES.length; zi++) {
-      const z = ZONES[zi];
-      const count = zoneCounts[zi];
-      for (let k = 0; k < count; k++) {
-        const uR = rand();
-        const r = Math.sqrt(z.rMin * z.rMin + uR * (z.rMax * z.rMax - z.rMin * z.rMin));
-        const theta = z.thetaCenter + (rand() - 0.5) * z.thetaWidth * 0.94;
-        const depthZ = (rand() - 0.5) * 2.0;
-
-        // Ultra-fine Apple sand grain sizing: mostly 1.0..2.1px with 10% subtle 2.2..2.8px glints
-        const isGlint = rand() < 0.10;
-        const baseSize = isGlint ? 2.1 + rand() * 0.7 : 0.95 + rand() * 1.15;
-        // Gentle radial softness near the very outer rim (0.84..0.96)
-        const rimFade = r > 0.84 ? 1.0 - 0.25 * ((r - 0.84) / 0.12) : 1.0;
-        const baseAlpha = (isGlint ? 0.82 : 0.42 + rand() * 0.36) * rimFade;
-        const shimmerTint = (rand() - 0.5) * 2.0;
-
-        aPolar[pIdx * 4 + 0] = r;
-        aPolar[pIdx * 4 + 1] = theta;
-        aPolar[pIdx * 4 + 2] = depthZ;
-        aPolar[pIdx * 4 + 3] = z.id;
-
-        aParams[pIdx * 4 + 0] = z.rMin;
-        aParams[pIdx * 4 + 1] = z.rMax;
-        aParams[pIdx * 4 + 2] = z.thetaWidth;
-        aParams[pIdx * 4 + 3] = rand();
-
-        aStyle[pIdx * 3 + 0] = baseSize;
-        aStyle[pIdx * 3 + 1] = baseAlpha;
-        aStyle[pIdx * 3 + 2] = shimmerTint;
-        pIdx++;
-      }
-    }
-
-    // 2. Decorative Mist & Powdery Outer Halo Layer (8,000 ultra-fine grains)
-    for (let k = 0; k < DECORATIVE_COUNT; k++) {
+    for (let i = 0; i < TOTAL_PARTICLES; i++) {
+      // Uniform isotropic 3D spherical distribution + delicate powdery mist halo
       const u = rand();
-      let r: number;
-      let alpha: number;
-      let size: number;
-      let tint: number;
+      const cosPhi = 2 * rand() - 1;
+      const sinPhi = Math.sqrt(Math.max(0, 1 - cosPhi * cosPhi));
+      const theta = rand() * 2 * Math.PI;
 
-      if (u < 0.48) {
-        // Feathered powdery outer mist halo (0.88..1.26) with smooth quadratic density falloff
-        const t = Math.pow(rand(), 1.55);
-        r = 0.88 + t * 0.38;
-        alpha = (1.0 - t * 0.82) * (0.22 + rand() * 0.35);
-        size = 0.85 + rand() * 1.15;
-        tint = (rand() - 0.4) * 1.6;
+      let r3: number;
+      let baseAlpha: number;
+      let baseSize: number;
+
+      if (u < 0.78) {
+        // Dense silky interior sphere (area-uniform projected density, zero hollow core!)
+        r3 = Math.pow(rand(), 0.42) * 0.96;
+        const isGlint = rand() < 0.11;
+        baseSize = isGlint ? 1.9 + rand() * 0.7 : 0.9 + rand() * 1.1;
+        baseAlpha = isGlint ? 0.85 : 0.46 + rand() * 0.36;
       } else {
-        // Luminous interior micro-sparkle & seamless depth dust (0.00..0.94)
-        r = Math.sqrt(rand()) * 0.94;
-        const isSparkle = rand() < 0.18;
-        alpha = isSparkle ? 0.38 + rand() * 0.28 : 0.14 + rand() * 0.22;
-        size = isSparkle ? 1.4 + rand() * 0.9 : 0.9 + rand() * 1.0;
-        tint = isSparkle ? 0.8 + rand() * 0.4 : (rand() - 0.5) * 1.8;
+        // Feathered powdery outer mist halo (0.88..1.26) with smooth falloff
+        const t = Math.pow(rand(), 1.55);
+        r3 = 0.88 + t * 0.38;
+        baseSize = 0.8 + rand() * 1.05;
+        baseAlpha = (1.0 - t * 0.84) * (0.20 + rand() * 0.36);
       }
 
-      const theta = rand() * 2 * Math.PI;
-      const depthZ = (rand() - 0.5) * 2.0;
+      aHomePos[i * 3 + 0] = r3 * sinPhi * Math.cos(theta);
+      aHomePos[i * 3 + 1] = r3 * sinPhi * Math.sin(theta);
+      aHomePos[i * 3 + 2] = r3 * cosPhi;
 
-      aPolar[pIdx * 4 + 0] = r;
-      aPolar[pIdx * 4 + 1] = theta;
-      aPolar[pIdx * 4 + 2] = depthZ;
-      aPolar[pIdx * 4 + 3] = -1;
+      aLife[i * 3 + 0] = rand();                  // staggered phase 0..1
+      aLife[i * 3 + 1] = 6.0 + rand() * 4.2;      // 6.0..10.2 sec cycle (incommensurate!)
+      aLife[i * 3 + 2] = 0.75 + rand() * 0.50;    // subtle per-particle velocity variation
 
-      aParams[pIdx * 4 + 0] = 0;
-      aParams[pIdx * 4 + 1] = 1;
-      aParams[pIdx * 4 + 2] = 0;
-      aParams[pIdx * 4 + 3] = rand();
-
-      aStyle[pIdx * 3 + 0] = size;
-      aStyle[pIdx * 3 + 1] = alpha;
-      aStyle[pIdx * 3 + 2] = tint;
-      pIdx++;
+      aStyle[i * 3 + 0] = baseSize;
+      aStyle[i * 3 + 1] = baseAlpha;
+      aStyle[i * 3 + 2] = (rand() - 0.45) * 2.0;  // crystalline ice-blue shimmer tint
     }
 
     const vao = gl.createVertexArray();
@@ -350,8 +355,8 @@ export class ParticleOrbRenderer {
       gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
     };
 
-    bindAttr('aPolar', aPolar, 4);
-    bindAttr('aParams', aParams, 4);
+    bindAttr('aHomePos', aHomePos, 3);
+    bindAttr('aLife', aLife, 3);
     bindAttr('aStyle', aStyle, 3);
 
     gl.bindVertexArray(null);
@@ -376,6 +381,23 @@ export class ParticleOrbRenderer {
 
   setOptions(partial: Partial<OrbRenderOptions>): void {
     this.options = { ...this.options, ...partial };
+  }
+
+  getCurrentSlotInfo(timeMs: number): {
+    slotIndex: number;
+    blockIndex: number;
+    totalBlocks: number;
+  } {
+    if (!this.message || this.message.slots.length === 0) {
+      return { slotIndex: 0, blockIndex: 0, totalBlocks: 0 };
+    }
+    const slotIndex = Math.floor(timeMs / this.options.slotDurationMs) % this.message.slots.length;
+    const blockIndex = Math.floor(slotIndex / 8);
+    return {
+      slotIndex,
+      blockIndex,
+      totalBlocks: this.message.totalBlocks,
+    };
   }
 
   renderAt(timeMs: number): void {
@@ -418,25 +440,8 @@ export class ParticleOrbRenderer {
     gl.uniform1f(this.uniforms.uReducedMotion, this.options.reducedMotion ? 1.0 : 0.0);
     gl.uniform1fv(this.uniforms.uZoneMod, this.zoneMod);
 
-    gl.drawArrays(gl.POINTS, 0, this.totalParticles);
+    gl.drawArrays(gl.POINTS, 0, TOTAL_PARTICLES);
     gl.bindVertexArray(null);
-  }
-
-  getCurrentSlotInfo(timeMs: number): {
-    slotIndex: number;
-    blockIndex: number;
-    totalBlocks: number;
-  } {
-    if (!this.message || this.message.slots.length === 0) {
-      return { slotIndex: 0, blockIndex: 0, totalBlocks: 0 };
-    }
-    const slotIndex = Math.floor(timeMs / this.options.slotDurationMs) % this.message.slots.length;
-    const blockIndex = Math.floor(slotIndex / 8);
-    return {
-      slotIndex,
-      blockIndex,
-      totalBlocks: this.message.totalBlocks,
-    };
   }
 
   start(onFrame?: (nowMs: number) => void): void {

@@ -1,52 +1,35 @@
 import { DATA_ZONE_LIST, PILOT_ZONE_LIST, TOTAL_ZONES } from './zones.ts';
 
 /**
- * Monochrome Apple Sky-Blue Optical Modem (Orthogonal Pilot/Data)
+ * Iso-Luminant Monochrome Apple Sky-Blue Sinusoidal Modem (v3 Fluid Architecture)
  *
- * Pure Apple Quick Start Sky-Blue Palette (zero green/teal two-tone):
- * - State +1 (Crisp Apple Sky-Blue): #4A9CFF -> RGB(74, 156, 255)
- * - State -1 (Airy Ice Sky-Blue):    #92D2FF -> RGB(146, 210, 255)
- * Both states sit inside the pure luminous Apple sky-blue hue family (B = 255),
- * delivering a strong exposure-invariant blue-excess signal (2B - G - R) / (R + G + B)
- * on both light and dark backgrounds and under heavy Night Shift.
+ * Exact iso-luminant luminous Apple Sky-Blue pair (matches Apple Quick Start orb):
+ * - State +1 (Apple Periwinkle Sky-Blue): #8AAEFF -> RGB(138, 174, 255), Y_sRGB = 0.4290
+ * - State -1 (Apple Ice Sky-Blue):        #4AB9FA -> RGB( 74, 185, 250), Y_sRGB = 0.4306 (ΔY = -0.0016)
  *
- * Orthogonal Walsh-Hadamard Carrier Separation:
- * - Data zones (24 zones): 5.0 Hz Manchester (W_2, period = 200 ms, half-slot = 100 ms)
- * - Pilot zones (4 chiral beacons at [0°, 30°, 90°, 210°]): 2.5 Hz Clock (W_1, period = 400 ms)
+ * Pure Continuous Sinusoidal Orthogonal Carriers (zero square-wave snaps/harmonics):
+ * - Data zones (24 zones): 5.0 Hz pure sine wave: ±sin(2π * phase) (period = 200 ms)
+ * - Pilot zones (4 chiral non-adjacent beacons at [0°, 60°, 120°, 210°]):
+ *   2.5 Hz pure sine wave: sin(2π * pilotPhase) (period = 400 ms)
+ * - Exact orthogonality <sin(πt/T), sin(2πt/T)> = 0 over every 2T window!
  */
 
 export const DEFAULT_SLOT_DURATION_MS = 200; // 5.0 slots/sec
-export const DEFAULT_RAMP_MS = 16.7;         // 1 frame @ 60 Hz
+export const DEFAULT_RAMP_MS = 16.7;         // Kept for API compatibility
 
-export const COLOR_BLUE_RGB = [74 / 255, 156 / 255, 255 / 255] as const;  // #4A9CFF
-export const COLOR_CYAN_RGB = [146 / 255, 210 / 255, 255 / 255] as const; // #92D2FF
+export const COLOR_BLUE_RGB = [138 / 255, 174 / 255, 255 / 255] as const; // #8AAEFF (Y=0.4290)
+export const COLOR_CYAN_RGB = [74 / 255, 185 / 255, 250 / 255] as const;  // #4AB9FA (Y=0.4306)
 
 /**
- * Smooth cosine-ramped square wave (period = 1.0 in normalized phase) in [-1, +1].
- * Polarity = +1 -> +1 in [0, 0.5), -1 in [0.5, 1).
- * Polarity = -1 -> -1 in [0, 0.5), +1 in [0.5, 1).
+ * Pure continuous sinusoidal Manchester wave (period = 1.0 in normalized phase) in [-1, +1].
+ * Zero sharp edges, zero higher harmonics, silky smooth to the human eye.
+ * Polarity = +1 -> positive half-cycle in [0, 0.5), negative in [0.5, 1).
+ * Polarity = -1 -> negative half-cycle in [0, 0.5), positive in [0.5, 1).
  */
-export function manchesterWave(bit: 0 | 1, phase: number, rampFraction = 0.0835): number {
+export function manchesterWave(bit: 0 | 1, phase: number, _rampFraction = 0.0835): number {
   const polarity = bit === 1 ? 1 : -1;
   const p = ((phase % 1) + 1) % 1;
-  const halfRamp = rampFraction * 0.5;
-
-  if (p < halfRamp) {
-    const t = (p + halfRamp) / rampFraction;
-    return polarity * Math.sin((t - 0.5) * Math.PI);
-  }
-  if (p < 0.5 - halfRamp) {
-    return polarity;
-  }
-  if (p < 0.5 + halfRamp) {
-    const t = (p - (0.5 - halfRamp)) / rampFraction;
-    return polarity * Math.cos(t * Math.PI);
-  }
-  if (p < 1.0 - halfRamp) {
-    return -polarity;
-  }
-  const t = (p - (1.0 - halfRamp)) / rampFraction;
-  return -polarity * Math.cos(t * Math.PI);
+  return polarity * Math.sin(2 * Math.PI * p);
 }
 
 /**
@@ -57,29 +40,28 @@ export function computeZoneModulation(
   slotBytes: Uint8Array,
   timeMs: number,
   slotDurationMs = DEFAULT_SLOT_DURATION_MS,
-  rampMs = DEFAULT_RAMP_MS,
+  _rampMs = DEFAULT_RAMP_MS,
   out = new Float32Array(TOTAL_ZONES)
 ): Float32Array {
   const slotPhase = (((timeMs % slotDurationMs) + slotDurationMs) % slotDurationMs) / slotDurationMs;
-  const dataRampFrac = Math.min(0.25, rampMs / slotDurationMs);
 
-  // Pilot zones: orthogonal 2.5 Hz W_1 wave (period = 2 * slotDurationMs)
+  // Pilot zones: orthogonal 2.5 Hz pure sine wave (period = 2 * slotDurationMs)
   const pilotPeriod = slotDurationMs * 2;
   const pilotPhase = (((timeMs % pilotPeriod) + pilotPeriod) % pilotPeriod) / pilotPeriod;
-  const pilotRampFrac = Math.min(0.15, rampMs / pilotPeriod);
-  const pilotVal = manchesterWave(1, pilotPhase, pilotRampFrac);
+  const pilotVal = Math.sin(2 * Math.PI * pilotPhase);
 
   for (const pZone of PILOT_ZONE_LIST) {
     out[pZone.id] = pilotVal;
   }
 
-  // 24 data zones: 5.0 Hz W_2 Manchester wave carrying 3 bytes MSB-first
+  // 24 data zones: 5.0 Hz pure sine wave carrying 3 bytes MSB-first
+  const baseSine = Math.sin(2 * Math.PI * slotPhase);
   for (const dZone of DATA_ZONE_LIST) {
     const bitIdx = dZone.dataBitIndex;
     const byteIdx = bitIdx >> 3;
     const bitPos = 7 - (bitIdx & 7);
-    const bit = ((slotBytes[byteIdx] >> bitPos) & 1) as 0 | 1;
-    out[dZone.id] = manchesterWave(bit, slotPhase, dataRampFrac);
+    const bit = (slotBytes[byteIdx] >> bitPos) & 1;
+    out[dZone.id] = bit === 1 ? baseSine : -baseSine;
   }
 
   return out;
@@ -99,8 +81,7 @@ export function packDataBitsToSlot(bits24: ArrayLike<number>): Uint8Array {
 }
 
 /**
- * Compute the monochrome Apple Sky-Blue RGB color (0..1) for modulation m in [-1, +1],
- * with depth delta in [0, 1] and optional luminance assist in [0, 0.04].
+ * Compute the iso-luminant Apple Sky-Blue RGB color (0..1) for modulation m in [-1, +1].
  */
 export function modulatedColorRgb(
   m: number,

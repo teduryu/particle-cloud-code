@@ -118,7 +118,7 @@ export function synthesizeCameraFrame(
         const [cr, cg, cb] = modulatedColorRgb(modVal, p.chromaDepth, p.lumAssist);
 
         // Seamless Apple Quick Start radial density (zero hollow center, feathered mist halo)
-        let alpha = 0.68 * (1 + 0.12 * modVal * p.chromaDepth);
+        let alpha = 0.70;
         if (dist > 0.94) alpha = Math.max(0, alpha * (1 - (dist - 0.94) / 0.12));
 
         // Add subtle decorative swirl texture (unmodulated)

@@ -217,11 +217,11 @@ function sampleUnwarpedRings(
       if (ang < 0) ang += 2 * Math.PI;
       const bin = Math.floor(ang * binScale) % PILOT_BINS;
 
-      // Exposure-invariant monochrome Apple Sky-Blue excess ratio:
-      // Works identically on light mode, dark mode, and heavy Night Shift!
+      // Exact iso-luminant opponent-chroma axis for #8AAEFF <-> #4AB9FA:
+      // Perpendicular to human luminance Y, invariant to exposure, and even stronger under Night Shift!
       const denom = Math.max(48, rC + gC + bC);
-      const blueSig = (2 * bC - gC - rC) / denom;
-      rings[rIdx][bin] += blueSig;
+      const chromaSig = (0.55 * rC + 0.45 * bC - gC) / denom;
+      rings[rIdx][bin] += chromaSig;
       weights[rIdx][bin] += 1;
     }
   }
@@ -457,7 +457,7 @@ export class ParticleCloudDecoder {
     const zoneDiffs = poolBinsToZones(dataRingDiffs, candidateTheta);
 
     let slotFired = false;
-    const minPeakScore = 0.03;
+    const minPeakScore = 0.014;
     const refractoryMs = slotMs * 0.65;
 
     if (
