@@ -96,11 +96,12 @@ void main() {
   // Subtle 3D spherical projection (depth perspective & Fresnel-like rim crowding)
   float persp = 1.0 / (2.8 - z * 0.45);
   float projScale = 2.48 * persp;
-  vec2 pos = vec2(cos(theta), sin(theta)) * r * projScale;
+  // Negate Y so WebGL clip space (+Y up) renders theta clockwise, matching Canvas 2D / camera (+Y down)
+  vec2 pos = vec2(cos(theta), -sin(theta)) * r * projScale;
 
   // Keep carrier particles strictly inside their projected zone radius (clamp slight persp drift)
   if (zoneId >= 0) {
-    pos = vec2(cos(theta), sin(theta)) * r * 0.88;
+    pos = vec2(cos(theta), -sin(theta)) * r * 0.88;
   } else {
     pos *= 0.88;
   }

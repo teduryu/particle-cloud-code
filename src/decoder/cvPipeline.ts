@@ -157,53 +157,77 @@ function sampleUnwarpedRings(
     new Float32Array(PILOT_BINS),
     new Float32Array(PILOT_BINS),
   ];
+  const weights: [Float32Array, Float32Array, Float32Array] = [
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+  ];
 
+  // Symmetric inverse affine M^{-1} = R(phi) * diag(1/a, 1/b) * R(-phi)
   const c = Math.cos(e.phi);
   const s = Math.sin(e.phi);
-  const m00 = c * c * e.a + s * s * e.b;
-  const m01 = c * s * (e.a - e.b);
-  const m10 = m01;
-  const m11 = s * s * e.a + c * c * e.b;
+  const invA = 1 / Math.max(1, e.a);
+  const invB = 1 / Math.max(1, e.b);
+  const im00 = c * c * invA + s * s * invB;
+  const im01 = c * s * (invA - invB);
+  const im11 = s * s * invA + c * c * invB;
+
+  const rad = Math.ceil(Math.max(e.a, e.b)) + 1;
+  const x0 = Math.max(0, Math.floor(e.cx - rad));
+  const x1 = Math.min(size - 1, Math.ceil(e.cx + rad));
+  const y0 = Math.max(0, Math.floor(e.cy - rad));
+  const y1 = Math.min(size - 1, Math.ceil(e.cy + rad));
+
+  const r0Min = RING_SPECS[0].rMin + 0.02;
+  const r0Max = RING_SPECS[0].rMax - 0.02;
+  const r1Min = RING_SPECS[1].rMin + 0.02;
+  const r1Max = RING_SPECS[1].rMax - 0.02;
+  const r2Min = RING_SPECS[2].rMin + 0.02;
+  const r2Max = RING_SPECS[2].rMax - 0.02;
+  const binScale = PILOT_BINS / (2 * Math.PI);
+
+  for (let py = y0; py <= y1; py++) {
+    const dy = py - e.cy;
+    const rowOff = py * size * 4;
+    for (let px = x0; px <= x1; px++) {
+      const dx = px - e.cx;
+      const u = im00 * dx + im01 * dy;
+      const v = im01 * dx + im11 * dy;
+      const r2 = u * u + v * v;
+      if (r2 < r0Min * r0Min || r2 > r2Max * r2Max) continue;
+
+      const idx = rowOff + px * 4;
+      const rC = rgba[idx];
+      const gC = rgba[idx + 1];
+      const bC = rgba[idx + 2];
+
+      if (rC > 240 && gC > 240 && bC > 240) continue;
+      const ink = 0.65 * bC + 0.35 * gC - rC - 8;
+      if (ink <= 0) continue;
+
+      const r = Math.sqrt(r2);
+      let rIdx = -1;
+      if (r >= r0Min && r <= r0Max) rIdx = 0;
+      else if (r >= r1Min && r <= r1Max) rIdx = 1;
+      else if (r >= r2Min && r <= r2Max) rIdx = 2;
+      if (rIdx === -1) continue;
+
+      let ang = Math.atan2(v, u);
+      if (ang < 0) ang += 2 * Math.PI;
+      const bin = Math.floor(ang * binScale) % PILOT_BINS;
+
+      const denom = Math.max(32, bC + gC - 2 * Math.min(rC, gC));
+      const bg = (bC - gC) / denom;
+      rings[rIdx][bin] += bg * ink;
+      weights[rIdx][bin] += ink;
+    }
+  }
 
   for (let rIdx = 0; rIdx < 3; rIdx++) {
-    const spec = RING_SPECS[rIdx];
-    const rSteps = 3;
-    const rSpan = spec.rMax - spec.rMin;
     const out = rings[rIdx];
-
+    const w = weights[rIdx];
     for (let bin = 0; bin < PILOT_BINS; bin++) {
-      const theta = (bin / PILOT_BINS) * 2 * Math.PI;
-      const cosT = Math.cos(theta);
-      const sinT = Math.sin(theta);
-
-      let bgSum = 0;
-      let weightSum = 0;
-
-      for (let rs = 0; rs < rSteps; rs++) {
-        const r = spec.rMin + rSpan * (0.24 + (rs / (rSteps - 1)) * 0.52);
-        const u = r * cosT;
-        const v = r * sinT;
-
-        const px = Math.round(e.cx + m00 * u + m01 * v);
-        const py = Math.round(e.cy + m10 * u + m11 * v);
-
-        if (px < 0 || px >= size || py < 0 || py >= size) continue;
-        const idx = (py * size + px) * 4;
-        const rC = rgba[idx];
-        const gC = rgba[idx + 1];
-        const bC = rgba[idx + 2];
-
-        if (rC > 240 && gC > 240 && bC > 240) continue;
-        const ink = Math.max(0, 0.65 * bC + 0.35 * gC - rC - 8);
-        if (ink <= 0) continue;
-
-        const denom = Math.max(32, bC + gC - 2 * Math.min(rC, gC));
-        const bg = (bC - gC) / denom;
-        bgSum += bg * ink;
-        weightSum += ink;
-      }
-
-      out[bin] = weightSum > 0 ? bgSum / weightSum : 0;
+      if (w[bin] > 0) out[bin] /= w[bin];
     }
   }
 

@@ -30,8 +30,8 @@ export const PILOT_ZONES = 4;
 export const BYTES_PER_SLOT = DATA_ZONES / 8; // 3 bytes
 
 export const PILOT_RING_INDEX = 1;
-export const PILOT_SECTORS_ON_MID = [0, 2, 5, 9] as const; // [0°, 60°, 150°, 270°]
-export const PILOT_ANGLES_DEG = [0, 60, 150, 270] as const;
+export const PILOT_SECTORS_ON_MID = [0, 1, 3, 7] as const; // [0°, 30°, 90°, 210°] (strictly chiral)
+export const PILOT_ANGLES_DEG = [0, 30, 90, 210] as const;
 
 export const RING_SPECS = [
   { ring: 0 as const, rMin: 0.14, rMax: 0.42, sectors: 4 },
