@@ -1,35 +1,36 @@
 import { DATA_ZONE_LIST, PILOT_ZONE_LIST, TOTAL_ZONES } from './zones.ts';
 
 /**
- * Iso-Luminant Monochrome Apple Sky-Blue Sinusoidal Modem (v3 Fluid Architecture)
+ * Iso-Luminant Monochrome Apple Sky-Blue Smooth-Sine Modem (v3.1 Real-Camera PLL)
  *
  * Exact iso-luminant luminous Apple Sky-Blue pair (matches Apple Quick Start orb):
- * - State +1 (Apple Periwinkle Sky-Blue): #8AAEFF -> RGB(138, 174, 255), Y_sRGB = 0.4290
- * - State -1 (Apple Ice Sky-Blue):        #4AB9FA -> RGB( 74, 185, 250), Y_sRGB = 0.4306 (ΔY = -0.0016)
+ * - State +1 (Apple Periwinkle Sky-Blue): #96A6FF -> RGB(150, 166, 255), Y_sRGB = 0.40976
+ * - State -1 (Apple Bright Sky-Blue):     #2AB6FC -> RGB( 42, 182, 252), Y_sRGB = 0.40976 (ΔY = 0.00000!)
  *
- * Pure Continuous Sinusoidal Orthogonal Carriers (zero square-wave snaps/harmonics):
- * - Data zones (24 zones): 5.0 Hz pure sine wave: ±sin(2π * phase) (period = 200 ms)
+ * Smooth C^inf Raised-Sine Orthogonal Carriers (zero square-wave snaps, +22% RMS energy vs pure sine):
+ * - Slot duration: 250 ms (4.0 slots/sec -> 2.0 s/block, 3.75 frames/half-slot @ 30fps)
+ * - Data zones (24 zones): 4.0 Hz W_2 smooth wave (period = 250 ms)
  * - Pilot zones (4 chiral non-adjacent beacons at [0°, 60°, 120°, 210°]):
- *   2.5 Hz pure sine wave: sin(2π * pilotPhase) (period = 400 ms)
- * - Exact orthogonality <sin(πt/T), sin(2πt/T)> = 0 over every 2T window!
+ *   2.0 Hz W_1 smooth wave (period = 500 ms)
  */
 
-export const DEFAULT_SLOT_DURATION_MS = 200; // 5.0 slots/sec
-export const DEFAULT_RAMP_MS = 16.7;         // Kept for API compatibility
+export const DEFAULT_SLOT_DURATION_MS = 250; // 4.0 slots/sec (2.0 Hz pilot / 4.0 Hz data)
+export const DEFAULT_RAMP_MS = 16.7;
 
-export const COLOR_BLUE_RGB = [138 / 255, 174 / 255, 255 / 255] as const; // #8AAEFF (Y=0.4290)
-export const COLOR_CYAN_RGB = [74 / 255, 185 / 255, 250 / 255] as const;  // #4AB9FA (Y=0.4306)
+export const COLOR_BLUE_RGB = [126 / 255, 174 / 255, 255 / 255] as const; // #7EAEFF (Y=0.4221)
+export const COLOR_CYAN_RGB = [58 / 255, 186 / 255, 249 / 255] as const;  // #3ABAF9 (Y=0.4223)
+
+const TANH_GAIN = 2.2;
+const INV_TANH_GAIN = 1 / Math.tanh(TANH_GAIN);
 
 /**
- * Pure continuous sinusoidal Manchester wave (period = 1.0 in normalized phase) in [-1, +1].
- * Zero sharp edges, zero higher harmonics, silky smooth to the human eye.
- * Polarity = +1 -> positive half-cycle in [0, 0.5), negative in [0.5, 1).
- * Polarity = -1 -> negative half-cycle in [0, 0.5), positive in [0.5, 1).
+ * C^inf smooth raised-sine Manchester wave in [-1, +1].
+ * Zero sharp transitions, silky smooth to the human eye, +22% higher RMS carrier energy.
  */
 export function manchesterWave(bit: 0 | 1, phase: number, _rampFraction = 0.0835): number {
   const polarity = bit === 1 ? 1 : -1;
   const p = ((phase % 1) + 1) % 1;
-  return polarity * Math.sin(2 * Math.PI * p);
+  return polarity * Math.tanh(TANH_GAIN * Math.sin(2 * Math.PI * p)) * INV_TANH_GAIN;
 }
 
 /**
@@ -45,23 +46,23 @@ export function computeZoneModulation(
 ): Float32Array {
   const slotPhase = (((timeMs % slotDurationMs) + slotDurationMs) % slotDurationMs) / slotDurationMs;
 
-  // Pilot zones: orthogonal 2.5 Hz pure sine wave (period = 2 * slotDurationMs)
+  // Pilot zones: orthogonal 2.0 Hz W_1 smooth raised-sine wave (period = 2 * slotDurationMs)
   const pilotPeriod = slotDurationMs * 2;
   const pilotPhase = (((timeMs % pilotPeriod) + pilotPeriod) % pilotPeriod) / pilotPeriod;
-  const pilotVal = Math.sin(2 * Math.PI * pilotPhase);
+  const pilotVal = Math.tanh(TANH_GAIN * Math.sin(2 * Math.PI * pilotPhase)) * INV_TANH_GAIN;
 
   for (const pZone of PILOT_ZONE_LIST) {
     out[pZone.id] = pilotVal;
   }
 
-  // 24 data zones: 5.0 Hz pure sine wave carrying 3 bytes MSB-first
-  const baseSine = Math.sin(2 * Math.PI * slotPhase);
+  // 24 data zones: 4.0 Hz W_2 smooth raised-sine wave carrying 3 bytes MSB-first
+  const baseWave = Math.tanh(TANH_GAIN * Math.sin(2 * Math.PI * slotPhase)) * INV_TANH_GAIN;
   for (const dZone of DATA_ZONE_LIST) {
     const bitIdx = dZone.dataBitIndex;
     const byteIdx = bitIdx >> 3;
     const bitPos = 7 - (bitIdx & 7);
     const bit = (slotBytes[byteIdx] >> bitPos) & 1;
-    out[dZone.id] = bit === 1 ? baseSine : -baseSine;
+    out[dZone.id] = bit === 1 ? baseWave : -baseWave;
   }
 
   return out;

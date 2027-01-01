@@ -214,6 +214,23 @@ export class CarouselAssembler {
     return this.getStatus();
   }
 
+  async tryDecodeWindow(candidate24: Uint8Array): Promise<boolean> {
+    if (candidate24.length !== RS_TOTAL_BYTES) return false;
+    const aligned = new Uint8Array(RS_TOTAL_BYTES);
+    for (let shift = 0; shift < SLOTS_PER_SUPERFRAME; shift++) {
+      for (let i = 0; i < SLOTS_PER_SUPERFRAME; i++) {
+        const srcOff = ((shift + i) % SLOTS_PER_SUPERFRAME) * BYTES_PER_SLOT;
+        aligned.set(candidate24.subarray(srcOff, srcOff + BYTES_PER_SLOT), i * BYTES_PER_SLOT);
+      }
+      const decoded = decodeSuperframe(aligned);
+      if (decoded) {
+        await this.acceptBlock(decoded);
+        return true;
+      }
+    }
+    return false;
+  }
+
   private async acceptBlock(block: DecodedBlock): Promise<void> {
     this.lastErrorsCorrected = block.errorsCorrected;
 

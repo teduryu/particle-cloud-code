@@ -314,12 +314,12 @@ export class ParticleOrbRenderer {
       let baseAlpha: number;
       let baseSize: number;
 
-      if (u < 0.78) {
-        // Dense silky interior sphere (area-uniform projected density, zero hollow core!)
+      if (u < 0.80) {
+        // Rich silky interior sphere matching Apple's dense luminous sky-blue core (still razor-fine grains)
         r3 = Math.pow(rand(), 0.42) * 0.96;
-        const isGlint = rand() < 0.11;
-        baseSize = isGlint ? 1.9 + rand() * 0.7 : 0.9 + rand() * 1.1;
-        baseAlpha = isGlint ? 0.85 : 0.46 + rand() * 0.36;
+        const isGlint = rand() < 0.12;
+        baseSize = isGlint ? 2.1 + rand() * 0.75 : 1.15 + rand() * 1.25;
+        baseAlpha = isGlint ? 0.92 : 0.62 + rand() * 0.32;
       } else {
         // Feathered powdery outer mist halo (0.88..1.26) with smooth falloff
         const t = Math.pow(rand(), 1.55);

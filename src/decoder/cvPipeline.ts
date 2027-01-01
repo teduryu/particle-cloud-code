@@ -90,8 +90,8 @@ export function fitOrbEllipse(rgba: Uint8ClampedArray, size = ROI_SIZE): OrbElli
 
       if (lum > 245 && maxC - minC < 22) continue;
 
-      const rawW = 0.55 * b + 0.45 * g - r - 6;
-      if (rawW <= 4) continue;
+      const rawW = Math.max(b - r, 0.65 * b + 0.35 * g - r) - 10;
+      if (rawW <= 6) continue;
       // Saturate weight so +1 and -1 modulated zones contribute equally (zero centroid wobble!)
       const w = rawW < 20 ? rawW : 20;
 
@@ -280,11 +280,11 @@ export class ParticleCloudDecoder {
   private readonly assembler = new CarouselAssembler();
   private readonly rotationPowerEma = new Float32Array(PILOT_BINS);
 
-  private prevAbsScore2 = 0;
-  private prevAbsScore1 = 0;
-  private prevTheta1 = 0;
-  private prevDataZoneDiffs1: Float32Array = new Float32Array(TOTAL_ZONES);
+  private readonly pllHistory: { timeMs: number; dot: number }[] = [];
+  private prevPllReIm = 0;
+  private prevZoneDiffs: Float32Array = new Float32Array(TOTAL_ZONES);
   private lastSlotFireMs = -1e9;
+  private readonly softSlotRing: Float32Array[] = [];
 
   private lockedThetaRad = 0;
   private pilotLocked = false;
@@ -297,11 +297,11 @@ export class ParticleCloudDecoder {
     this.buffer.length = 0;
     this.assembler.reset();
     this.rotationPowerEma.fill(0);
-    this.prevAbsScore2 = 0;
-    this.prevAbsScore1 = 0;
-    this.prevTheta1 = 0;
-    this.prevDataZoneDiffs1 = new Float32Array(TOTAL_ZONES);
+    this.pllHistory.length = 0;
+    this.prevPllReIm = 0;
+    this.prevZoneDiffs = new Float32Array(TOTAL_ZONES);
     this.lastSlotFireMs = -1e9;
+    this.softSlotRing.length = 0;
     this.lockedThetaRad = 0;
     this.pilotLocked = false;
   }
@@ -456,33 +456,93 @@ export class ParticleCloudDecoder {
 
     const zoneDiffs = poolBinsToZones(dataRingDiffs, candidateTheta);
 
+    // 2.0 Hz Complex PLL over sliding 2*slotMs window (noise-averaged sub-frame slot boundary clock!)
+    const signedDot = rawDots[bestShift];
+    this.pllHistory.push({ timeMs, dot: signedDot });
+    const pllWindowMs = slotMs * 2.0;
+    while (this.pllHistory.length > 0 && timeMs - this.pllHistory[0].timeMs > pllWindowMs) {
+      this.pllHistory.shift();
+    }
+
+    let pllRe = 0;
+    let pllIm = 0;
+    const omega = Math.PI / slotMs; // 2*PI / (2*slotMs)
+    for (const h of this.pllHistory) {
+      const tau = h.timeMs - timeMs; // in [-2*slotMs, 0]
+      const ang = omega * tau;
+      pllRe += h.dot * Math.cos(ang);
+      pllIm -= h.dot * Math.sin(ang);
+    }
+    const pllN = Math.max(1, this.pllHistory.length);
+    pllRe /= pllN;
+    pllIm /= pllN;
+    const pllMag = Math.hypot(pllRe, pllIm);
+    const currReIm = pllRe * pllIm;
+
     let slotFired = false;
-    const minPeakScore = 0.014;
-    const refractoryMs = slotMs * 0.65;
+    const minPllMag = 0.008;
+    const refractoryMs = slotMs * 0.72;
 
     if (
-      this.prevAbsScore1 > minPeakScore &&
-      this.prevAbsScore1 >= this.prevAbsScore2 &&
-      this.prevAbsScore1 > bestAbsScore &&
+      this.pllHistory.length >= 6 &&
+      pllMag > minPllMag &&
+      this.prevPllReIm <= 0 &&
+      currReIm > 0 &&
       timeMs - this.lastSlotFireMs >= refractoryMs
     ) {
-      this.lockedThetaRad = this.prevTheta1;
+      this.lockedThetaRad = candidateTheta;
       this.pilotLocked = true;
       this.lastSlotFireMs = timeMs;
       slotFired = true;
 
+      // Pick whichever frame (prev vs curr) sits closest to the exact PLL zero-crossing!
+      const usePrev = Math.abs(this.prevPllReIm) < Math.abs(currReIm);
+      const bestDiffs = usePrev ? this.prevZoneDiffs : zoneDiffs;
+
+      // Save analog soft bit vector (24 zones) for both immediate decode and multi-cycle soft averaging
+      const soft24 = new Float32Array(24);
       const bits24 = new Int8Array(24);
       for (const dz of DATA_ZONE_LIST) {
-        bits24[dz.dataBitIndex] = this.prevDataZoneDiffs1[dz.id] >= 0 ? 1 : 0;
+        const v = bestDiffs[dz.id];
+        soft24[dz.dataBitIndex] = v;
+        bits24[dz.dataBitIndex] = v >= 0 ? 1 : 0;
       }
+      this.softSlotRing.push(soft24);
+      if (this.softSlotRing.length > 64) this.softSlotRing.shift();
+
       const slotBytes = packDataBitsToSlot(bits24);
       await this.assembler.pushSlot(slotBytes);
+
+      // Soft-decision multi-cycle boost: if a 1-block or 2-block carousel repeats under noisy camera,
+      // average analog soft vectors across 2..4 passes (period = 8 or 16 slots) to boost SNR by sqrt(K)!
+      if (!this.assembler.getStatus().complete && this.softSlotRing.length >= 16) {
+        const n = this.softSlotRing.length;
+        for (const period of [8, 16]) {
+          if (n >= period + 8) {
+            const avg24Bytes = new Uint8Array(24);
+            for (let s = 0; s < 8; s++) {
+              const sumBits = new Float32Array(24);
+              let passes = 0;
+              for (let idx = n - 8 + s; idx >= 0 && passes < 4; idx -= period) {
+                const vec = this.softSlotRing[idx];
+                for (let b = 0; b < 24; b++) sumBits[b] += vec[b];
+                passes++;
+              }
+              const hard = new Int8Array(24);
+              for (let b = 0; b < 24; b++) hard[b] = sumBits[b] >= 0 ? 1 : 0;
+              const sb = packDataBitsToSlot(hard);
+              avg24Bytes[s * 3] = sb[0];
+              avg24Bytes[s * 3 + 1] = sb[1];
+              avg24Bytes[s * 3 + 2] = sb[2];
+            }
+            await this.assembler.tryDecodeWindow(avg24Bytes);
+          }
+        }
+      }
     }
 
-    this.prevAbsScore2 = this.prevAbsScore1;
-    this.prevAbsScore1 = bestAbsScore;
-    this.prevTheta1 = candidateTheta;
-    this.prevDataZoneDiffs1 = zoneDiffs;
+    this.prevPllReIm = currReIm;
+    this.prevZoneDiffs = zoneDiffs;
 
     return {
       ellipse,
