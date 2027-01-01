@@ -14,7 +14,7 @@ import { DATA_ZONE_LIST, PILOT_ZONE_LIST, TOTAL_ZONES } from './zones.ts';
  *   2.0 Hz W_1 smooth wave (period = 500 ms)
  */
 
-export const DEFAULT_SLOT_DURATION_MS = 250; // 4.0 slots/sec (2.0 Hz pilot / 4.0 Hz data)
+export const DEFAULT_SLOT_DURATION_MS = 200; // 5.0 slots/sec (2.5 Hz pilot / 5.0 Hz data -> 1.6s/block)
 export const DEFAULT_RAMP_MS = 16.7;
 
 export const COLOR_BLUE_RGB = [126 / 255, 174 / 255, 255 / 255] as const; // #7EAEFF (Y=0.4221)

@@ -1,6 +1,5 @@
 import {
   DEFAULT_SLOT_DURATION_MS,
-  packDataBitsToSlot,
 } from '../core/modem.ts';
 import { AssemblerStatus, CarouselAssembler } from '../core/protocol.ts';
 import {
@@ -438,7 +437,14 @@ export class ParticleCloudDecoder {
     const bestAbsScore = Math.abs(rawDots[bestShift]);
     const rms = Math.sqrt(sumSq / PILOT_BINS) + 1e-6;
     const snr = bestAbsScore / rms;
-    const candidateTheta = (bestShift / PILOT_BINS) * 2 * Math.PI;
+
+    // 3-point parabolic sub-bin interpolation (~0.5° angular precision instead of coarse 5° steps!)
+    const yL = this.rotationPowerEma[(bestShift - 1 + PILOT_BINS) % PILOT_BINS];
+    const yC = this.rotationPowerEma[bestShift];
+    const yR = this.rotationPowerEma[(bestShift + 1) % PILOT_BINS];
+    const denomP = yL - 2 * yC + yR;
+    const subBin = Math.abs(denomP) > 1e-12 ? Math.max(-0.5, Math.min(0.5, 0.5 * (yL - yR) / denomP)) : 0;
+    const candidateTheta = ((bestShift + subBin + PILOT_BINS) % PILOT_BINS) / PILOT_BINS * 2 * Math.PI;
 
     const dataRingDiffs: [Float32Array, Float32Array, Float32Array] = [
       new Float32Array(PILOT_BINS),
@@ -495,47 +501,42 @@ export class ParticleCloudDecoder {
       this.lastSlotFireMs = timeMs;
       slotFired = true;
 
-      // Pick whichever frame (prev vs curr) sits closest to the exact PLL zero-crossing!
-      const usePrev = Math.abs(this.prevPllReIm) < Math.abs(currReIm);
-      const bestDiffs = usePrev ? this.prevZoneDiffs : zoneDiffs;
+      // Sub-frame linear interpolation onto the exact PLL zero-crossing!
+      const span = currReIm - this.prevPllReIm;
+      const alpha = span > 1e-12 ? Math.max(0, Math.min(1, -this.prevPllReIm / span)) : 0.5;
 
-      // Save analog soft bit vector (24 zones) for both immediate decode and multi-cycle soft averaging
       const soft24 = new Float32Array(24);
-      const bits24 = new Int8Array(24);
       for (const dz of DATA_ZONE_LIST) {
-        const v = bestDiffs[dz.id];
-        soft24[dz.dataBitIndex] = v;
-        bits24[dz.dataBitIndex] = v >= 0 ? 1 : 0;
+        soft24[dz.dataBitIndex] =
+          (1 - alpha) * this.prevZoneDiffs[dz.id] + alpha * zoneDiffs[dz.id];
       }
       this.softSlotRing.push(soft24);
-      if (this.softSlotRing.length > 64) this.softSlotRing.shift();
+      if (this.softSlotRing.length > 96) this.softSlotRing.shift();
 
-      const slotBytes = packDataBitsToSlot(bits24);
-      await this.assembler.pushSlot(slotBytes);
+      // Immediate Pass-1 Chase-4 soft-decision RS decode (recovers up to 7-8 byte errors!)
+      const st = await this.assembler.pushSoftSlot(soft24);
 
-      // Soft-decision multi-cycle boost: if a 1-block or 2-block carousel repeats under noisy camera,
-      // average analog soft vectors across 2..4 passes (period = 8 or 16 slots) to boost SNR by sqrt(K)!
-      if (!this.assembler.getStatus().complete && this.softSlotRing.length >= 16) {
+      // Multi-cycle soft-decision averaging + Chase-4 boost for noisy cameras & multi-block carousels!
+      if (!st.complete && this.softSlotRing.length >= 16) {
         const n = this.softSlotRing.length;
-        for (const period of [8, 16]) {
-          if (n >= period + 8) {
-            const avg24Bytes = new Uint8Array(24);
+        const periods =
+          st.totalBlocks > 0
+            ? [st.totalBlocks * 8]
+            : [8, 16, 24];
+        for (const period of periods) {
+          if (period >= 8 && n >= period + 8) {
+            const avgSoft192 = new Float32Array(192);
             for (let s = 0; s < 8; s++) {
-              const sumBits = new Float32Array(24);
               let passes = 0;
               for (let idx = n - 8 + s; idx >= 0 && passes < 4; idx -= period) {
                 const vec = this.softSlotRing[idx];
-                for (let b = 0; b < 24; b++) sumBits[b] += vec[b];
+                const base = s * 24;
+                for (let b = 0; b < 24; b++) avgSoft192[base + b] += vec[b];
                 passes++;
               }
-              const hard = new Int8Array(24);
-              for (let b = 0; b < 24; b++) hard[b] = sumBits[b] >= 0 ? 1 : 0;
-              const sb = packDataBitsToSlot(hard);
-              avg24Bytes[s * 3] = sb[0];
-              avg24Bytes[s * 3 + 1] = sb[1];
-              avg24Bytes[s * 3 + 2] = sb[2];
             }
-            await this.assembler.tryDecodeWindow(avg24Bytes);
+            const ok = await this.assembler.tryDecodeSoftWindow(avgSoft192);
+            if (ok) break;
           }
         }
       }

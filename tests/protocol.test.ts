@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { CarouselAssembler, encodeMessage } from '../src/core/protocol.ts';
+import { CarouselAssembler, decodeSuperframeSoft, encodeMessage } from '../src/core/protocol.ts';
 
 describe('Multi-Block Superframe Protocol & Cyclic Carousel', () => {
   it('round-trips a short single-block token starting mid-superframe (cyclic alignment)', async () => {
@@ -60,5 +60,25 @@ describe('Multi-Block Superframe Protocol & Cyclic Carousel', () => {
     expect(status.complete).toBe(true);
     expect(status.text).toBe(text);
     expect(status.lastErrorsCorrected).toBe(3);
+  });
+
+  it('Chase-4 soft-decision RS recovers 7 simultaneous corrupted bytes (beyond standard 4-byte RS limit)', async () => {
+    const msg = await encodeMessage('Chase4OK!');
+    const cw = msg.superframes[0];
+    const soft192 = new Float32Array(192);
+    for (let i = 0; i < 192; i++) {
+      const bit = (cw[i >> 3] >> (7 - (i & 7))) & 1;
+      soft192[i] = bit === 1 ? 1.0 : -1.0;
+    }
+    // Corrupt 4 strong bytes (handled by RS(24,16)) + 3 additional weak low-confidence bits in distinct bytes (7 byte errors total!)
+    for (const byteIdx of [0, 5, 11, 18]) {
+      soft192[byteIdx * 8] *= -0.9;
+    }
+    for (const byteIdx of [2, 8, 15]) {
+      soft192[byteIdx * 8 + 3] *= -0.02;
+    }
+    const decoded = decodeSuperframeSoft(soft192);
+    expect(decoded).not.toBeNull();
+    expect(new TextDecoder().decode(decoded!.payload)).toBe('Chase4OK!');
   });
 });
