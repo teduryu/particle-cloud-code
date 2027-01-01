@@ -117,10 +117,9 @@ export function synthesizeCameraFrame(
         const modVal = zIdx >= 0 ? zoneMod[zIdx] : 0;
         const [cr, cg, cb] = modulatedColorRgb(modVal, p.chromaDepth, p.lumAssist);
 
-        // Organic radial alpha density (denser on ring shell, soft outer halo)
-        let alpha = 0.78;
-        if (dist < 0.14) alpha = 0.40 + 2.5 * dist;
-        else if (dist > 0.94) alpha = Math.max(0, 0.78 * (1 - (dist - 0.94) / 0.10));
+        // Seamless Apple Quick Start radial density (zero hollow center, feathered mist halo)
+        let alpha = 0.68 * (1 + 0.12 * modVal * p.chromaDepth);
+        if (dist > 0.94) alpha = Math.max(0, alpha * (1 - (dist - 0.94) / 0.12));
 
         // Add subtle decorative swirl texture (unmodulated)
         const swirl = 0.05 * Math.sin(dist * 12 + Math.atan2(v, u) * 3 - timeMs * 0.002);

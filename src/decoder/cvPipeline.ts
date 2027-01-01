@@ -90,8 +90,10 @@ export function fitOrbEllipse(rgba: Uint8ClampedArray, size = ROI_SIZE): OrbElli
 
       if (lum > 245 && maxC - minC < 22) continue;
 
-      const w = 0.65 * b + 0.35 * g - r - 18;
-      if (w <= 8) continue;
+      const rawW = 0.55 * b + 0.45 * g - r - 6;
+      if (rawW <= 4) continue;
+      // Saturate weight so +1 and -1 modulated zones contribute equally (zero centroid wobble!)
+      const w = rawW < 20 ? rawW : 20;
 
       sumW += w;
       sumX += w * x;
@@ -102,7 +104,7 @@ export function fitOrbEllipse(rgba: Uint8ClampedArray, size = ROI_SIZE): OrbElli
     }
   }
 
-  if (sumW < 2000) {
+  if (sumW < 900) {
     return {
       valid: false,
       cx: size * 0.5,
@@ -128,7 +130,7 @@ export function fitOrbEllipse(rgba: Uint8ClampedArray, size = ROI_SIZE): OrbElli
   const lambda1 = Math.max(1, 0.5 * (trace + disc));
   const lambda2 = Math.max(1, 0.5 * (trace - disc));
 
-  const scale = 1.98;
+  const scale = 2.02;
   const a = Math.min(size * 0.49, scale * Math.sqrt(lambda1));
   const b = Math.min(size * 0.49, scale * Math.sqrt(lambda2));
   const phi = 0.5 * Math.atan2(2 * cxy, cxx - cyy);
@@ -178,12 +180,12 @@ function sampleUnwarpedRings(
   const y0 = Math.max(0, Math.floor(e.cy - rad));
   const y1 = Math.min(size - 1, Math.ceil(e.cy + rad));
 
-  const r0Min = RING_SPECS[0].rMin + 0.02;
-  const r0Max = RING_SPECS[0].rMax - 0.02;
-  const r1Min = RING_SPECS[1].rMin + 0.02;
-  const r1Max = RING_SPECS[1].rMax - 0.02;
-  const r2Min = RING_SPECS[2].rMin + 0.02;
-  const r2Max = RING_SPECS[2].rMax - 0.02;
+  const r0Min = Math.max(0.06, RING_SPECS[0].rMin + 0.03);
+  const r0Max = RING_SPECS[0].rMax - 0.03;
+  const r1Min = RING_SPECS[1].rMin + 0.03;
+  const r1Max = RING_SPECS[1].rMax - 0.03;
+  const r2Min = RING_SPECS[2].rMin + 0.03;
+  const r2Max = RING_SPECS[2].rMax - 0.03;
   const binScale = PILOT_BINS / (2 * Math.PI);
 
   for (let py = y0; py <= y1; py++) {
@@ -201,9 +203,8 @@ function sampleUnwarpedRings(
       const gC = rgba[idx + 1];
       const bC = rgba[idx + 2];
 
-      if (rC > 240 && gC > 240 && bC > 240) continue;
-      const ink = 0.65 * bC + 0.35 * gC - rC - 8;
-      if (ink <= 0) continue;
+      // Skip only clipped specular white glare (keep all pale sky-blue & Night Shift pixels)
+      if (rC > 246 && gC > 246 && bC > 246) continue;
 
       const r = Math.sqrt(r2);
       let rIdx = -1;
@@ -216,10 +217,12 @@ function sampleUnwarpedRings(
       if (ang < 0) ang += 2 * Math.PI;
       const bin = Math.floor(ang * binScale) % PILOT_BINS;
 
-      const denom = Math.max(32, bC + gC - 2 * Math.min(rC, gC));
-      const bg = (bC - gC) / denom;
-      rings[rIdx][bin] += bg * ink;
-      weights[rIdx][bin] += ink;
+      // Exposure-invariant monochrome Apple Sky-Blue excess ratio:
+      // Works identically on light mode, dark mode, and heavy Night Shift!
+      const denom = Math.max(48, rC + gC + bC);
+      const blueSig = (2 * bC - gC - rC) / denom;
+      rings[rIdx][bin] += blueSig;
+      weights[rIdx][bin] += 1;
     }
   }
 
@@ -454,7 +457,7 @@ export class ParticleCloudDecoder {
     const zoneDiffs = poolBinsToZones(dataRingDiffs, candidateTheta);
 
     let slotFired = false;
-    const minPeakScore = 0.045;
+    const minPeakScore = 0.03;
     const refractoryMs = slotMs * 0.65;
 
     if (

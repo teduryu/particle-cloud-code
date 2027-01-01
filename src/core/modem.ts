@@ -1,26 +1,25 @@
 import { DATA_ZONE_LIST, PILOT_ZONE_LIST, TOTAL_ZONES } from './zones.ts';
 
 /**
- * Iso-Luminant Chrominance Modem (v2 Audited Specification — Orthogonal Pilot/Data)
+ * Monochrome Apple Sky-Blue Optical Modem (Orthogonal Pilot/Data)
  *
- * Verified sRGB color pair:
- * - State +1 (Apple Blue):       #007AFF -> RGB(0, 122, 255), Y_sRGB = 0.2114
- * - State -1 (Iso-Luminant Cyan):#0089B4 -> RGB(0, 137, 180), Y_sRGB = 0.2119 (ΔY = +0.0005)
+ * Pure Apple Quick Start Sky-Blue Palette (zero green/teal two-tone):
+ * - State +1 (Crisp Apple Sky-Blue): #4A9CFF -> RGB(74, 156, 255)
+ * - State -1 (Airy Ice Sky-Blue):    #92D2FF -> RGB(146, 210, 255)
+ * Both states sit inside the pure luminous Apple sky-blue hue family (B = 255),
+ * delivering a strong exposure-invariant blue-excess signal (2B - G - R) / (R + G + B)
+ * on both light and dark backgrounds and under heavy Night Shift.
  *
  * Orthogonal Walsh-Hadamard Carrier Separation:
  * - Data zones (24 zones): 5.0 Hz Manchester (W_2, period = 200 ms, half-slot = 100 ms)
- *   -> Zero integral over every 200 ms slot!
- * - Pilot zones (4 asymmetric beacons at [0°, 60°, 150°, 270°]): 2.5 Hz Clock (W_1, period = 400 ms)
- *   -> +1 for even 200 ms slots, -1 for odd 200 ms slots!
- *   -> Strictly orthogonal to all 24 data zones (<W_1, W_2> = 0), yielding zero data interference
- *      on the 72-bin 1D circular pilot correlation and crisp slot-boundary peaks every 200 ms!
+ * - Pilot zones (4 chiral beacons at [0°, 30°, 90°, 210°]): 2.5 Hz Clock (W_1, period = 400 ms)
  */
 
 export const DEFAULT_SLOT_DURATION_MS = 200; // 5.0 slots/sec
 export const DEFAULT_RAMP_MS = 16.7;         // 1 frame @ 60 Hz
 
-export const COLOR_BLUE_RGB = [0 / 255, 122 / 255, 255 / 255] as const; // #007AFF
-export const COLOR_CYAN_RGB = [0 / 255, 137 / 255, 180 / 255] as const; // #0089B4
+export const COLOR_BLUE_RGB = [74 / 255, 156 / 255, 255 / 255] as const;  // #4A9CFF
+export const COLOR_CYAN_RGB = [146 / 255, 210 / 255, 255 / 255] as const; // #92D2FF
 
 /**
  * Smooth cosine-ramped square wave (period = 1.0 in normalized phase) in [-1, +1].
@@ -61,7 +60,7 @@ export function computeZoneModulation(
   rampMs = DEFAULT_RAMP_MS,
   out = new Float32Array(TOTAL_ZONES)
 ): Float32Array {
-  const slotPhase = ((timeMs % slotDurationMs) + slotDurationMs) % slotDurationMs / slotDurationMs;
+  const slotPhase = (((timeMs % slotDurationMs) + slotDurationMs) % slotDurationMs) / slotDurationMs;
   const dataRampFrac = Math.min(0.25, rampMs / slotDurationMs);
 
   // Pilot zones: orthogonal 2.5 Hz W_1 wave (period = 2 * slotDurationMs)
@@ -100,7 +99,7 @@ export function packDataBitsToSlot(bits24: ArrayLike<number>): Uint8Array {
 }
 
 /**
- * Compute the iso-luminant RGB color (0..1) for modulation m in [-1, +1],
+ * Compute the monochrome Apple Sky-Blue RGB color (0..1) for modulation m in [-1, +1],
  * with depth delta in [0, 1] and optional luminance assist in [0, 0.04].
  */
 export function modulatedColorRgb(

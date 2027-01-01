@@ -1,13 +1,14 @@
 /**
- * 28-Zone Polar Layout for the v2 Audited Particle Cloud Architecture.
+ * 28-Zone Contiguous Polar Layout for Apple-Faithful Monochrome Particle Cloud.
  *
- * - Ring 0 (Inner): r in [0.14, 0.42], 4 sectors (90 deg)  -> 4 data zones
- * - Ring 1 (Mid):   r in [0.44, 0.70], 12 sectors (30 deg) -> 4 asymmetric pilots + 8 data zones
- * - Ring 2 (Outer): r in [0.72, 0.94], 12 sectors (30 deg) -> 12 data zones
+ * Contiguous from center to rim (zero hollow center, zero concentric gaps):
+ * - Ring 0 (Inner): r in [0.00, 0.38], 4 sectors (90 deg)  -> 4 data zones
+ * - Ring 1 (Mid):   r in [0.38, 0.68], 12 sectors (30 deg) -> 4 chiral pilots + 8 data zones
+ * - Ring 2 (Outer): r in [0.68, 0.96], 12 sectors (30 deg) -> 12 data zones
  *
- * Total: 28 zones = 4 invisible pilot beacons + 24 data zones (3 bytes / slot).
- * Pilot sectors on Ring 1: indices [0, 2, 5, 9] -> angles [0°, 60°, 150°, 270°].
- * Cyclic angular gaps: 60°, 90°, 120°, 90° -> strictly unique across 0..360°.
+ * Total: 28 zones = 4 invisible chiral pilot beacons + 24 data zones (3 bytes / slot).
+ * Pilot sectors on Ring 1: indices [0, 1, 3, 7] -> angles [0°, 30°, 90°, 210°].
+ * Cyclic angular gaps: 30°, 60°, 120°, 150° -> strictly chiral & unique across 0..360°.
  */
 
 export interface PolarZone {
@@ -30,13 +31,13 @@ export const PILOT_ZONES = 4;
 export const BYTES_PER_SLOT = DATA_ZONES / 8; // 3 bytes
 
 export const PILOT_RING_INDEX = 1;
-export const PILOT_SECTORS_ON_MID = [0, 1, 3, 7] as const; // [0°, 30°, 90°, 210°] (strictly chiral)
-export const PILOT_ANGLES_DEG = [0, 30, 90, 210] as const;
+export const PILOT_SECTORS_ON_MID = [0, 2, 4, 7] as const; // [0°, 60°, 120°, 210°] (chiral & non-adjacent)
+export const PILOT_ANGLES_DEG = [0, 60, 120, 210] as const;
 
 export const RING_SPECS = [
-  { ring: 0 as const, rMin: 0.14, rMax: 0.42, sectors: 4 },
-  { ring: 1 as const, rMin: 0.44, rMax: 0.70, sectors: 12 },
-  { ring: 2 as const, rMin: 0.72, rMax: 0.94, sectors: 12 },
+  { ring: 0 as const, rMin: 0.0, rMax: 0.38, sectors: 4 },
+  { ring: 1 as const, rMin: 0.38, rMax: 0.68, sectors: 12 },
+  { ring: 2 as const, rMin: 0.68, rMax: 0.96, sectors: 12 },
 ] as const;
 
 function buildZones(): PolarZone[] {
@@ -46,7 +47,7 @@ function buildZones(): PolarZone[] {
 
   for (const spec of RING_SPECS) {
     const thetaWidth = (2 * Math.PI) / spec.sectors;
-    const rCenter = 0.5 * (spec.rMin + spec.rMax);
+    const rCenter = spec.ring === 0 ? 0.22 : 0.5 * (spec.rMin + spec.rMax);
 
     for (let s = 0; s < spec.sectors; s++) {
       const pilotIndex =
@@ -114,7 +115,8 @@ export function sampleZoneIndex(
   for (let i = 0; i < RING_SPECS.length; i++) {
     const spec = RING_SPECS[i];
     const radialPad = (spec.rMax - spec.rMin) * guardMargin;
-    if (r >= spec.rMin + radialPad && r <= spec.rMax - radialPad) {
+    const minBound = i === 0 ? Math.max(0.04, spec.rMin + radialPad) : spec.rMin + radialPad;
+    if (r >= minBound && r <= spec.rMax - radialPad) {
       ringIdx = i;
       break;
     }
@@ -126,7 +128,7 @@ export function sampleZoneIndex(
   // Center of sector s is s * step -> shift by step/2 to bin cleanly
   const shifted = wrapAngle(theta + step * 0.5);
   const sector = Math.floor(shifted / step) % spec.sectors;
-  const localFrac = (shifted / step) - Math.floor(shifted / step); // 0..1, center at 0.5
+  const localFrac = shifted / step - Math.floor(shifted / step); // 0..1, center at 0.5
   if (localFrac < guardMargin || localFrac > 1 - guardMargin) {
     return -1;
   }
