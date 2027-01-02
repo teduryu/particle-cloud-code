@@ -22,6 +22,11 @@ const CRC24_TABLE = new Uint32Array(256);
 })();
 
 export function crc24(data: Uint8Array, offset = 0, length = data.length - offset): number {
+  if (offset < 0 || length < 0 || offset + length > data.length) {
+    throw new RangeError(
+      `crc24 slice out of bounds: offset=${offset}, length=${length}, data.length=${data.length}`
+    );
+  }
   let crc = CRC24_INIT;
   const end = offset + length;
   for (let i = offset; i < end; i++) {

@@ -34,7 +34,8 @@ export interface OrbRenderOptions {
   theme: 'light' | 'dark';
   chromaDepth: number;      // 0..1 (default 1.0)
   lumAssist: number;        // 0..0.04 (default 0.0)
-  slotDurationMs: number;   // default 200 ms (5 slots/sec)
+  slotDurationMs: number;   // default 100 ms (10 slots/sec)
+  rampMs?: number;          // optional raised-cosine edge ramp (defaults to DEFAULT_RAMP_MS)
   reducedMotion: boolean;
 }
 
@@ -852,7 +853,8 @@ export class ParticleOrbRenderer {
     if (!this.message || this.message.slots.length === 0) {
       return { slotIndex: 0, blockIndex: 0, totalBlocks: 0 };
     }
-    const slotIndex = Math.floor(timeMs / this.options.slotDurationMs) % this.message.slots.length;
+    const totalSlots = this.message.slots.length;
+    const slotIndex = ((Math.floor(timeMs / this.options.slotDurationMs) % totalSlots) + totalSlots) % totalSlots;
     const blockIndex = Math.floor(slotIndex / this.message.profile.slots);
     return {
       slotIndex,
@@ -870,7 +872,7 @@ export class ParticleOrbRenderer {
         this.message.dbpskStates,
         timeMs,
         this.options.slotDurationMs,
-        DEFAULT_RAMP_MS,
+        this.options.rampMs ?? DEFAULT_RAMP_MS,
         this.zoneMod
       );
     } else {

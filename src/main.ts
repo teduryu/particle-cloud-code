@@ -365,8 +365,9 @@ function captureAndDispatchFrame(nowMs: number, meta?: VideoFrameMeta) {
   }
 
   if (!scanCompleted && !scanBusy && scanVideo.readyState >= 2 && scanVideo.videoWidth > 0) {
-    // Use zero-stall GPU 72×12 polar unwarp FBO on 5 of 6 frames once ellipse is locked;
+    // Use zero-stall GPU 120×12 polar unwarp FBO on 5 of 6 frames once ellipse is locked;
     // refresh 128×128 ellipse geometry every 6th frame (or when unlocked / fallback).
+    // Note: lastValidEllipse already carries the worker KF-predicted geometry (cx, cy, rx, ry, angle, projK).
     const useGpuPolar = gpuUnwarper !== null && lastValidEllipse !== null && polarFrameCounter % 6 !== 0;
     polarFrameCounter++;
 
@@ -575,6 +576,7 @@ bindVal(simNight, 'val-sim-night', (v) => `${v}%`);
 bindVal(simGlare, 'val-sim-glare', (v) => `${v}%`);
 
 let simRunning = false;
+let simBusy = false;
 let simTimer: number | null = null;
 let simStartMs = 0;
 let simClockMs = 137;
@@ -608,42 +610,48 @@ btnSimToggle.addEventListener('click', () => {
   simStatus.textContent = '実行中';
   simStatus.className = 'status-badge locked';
 
-  // Step at simulated 30fps (33.33 ms)
+  // Step at simulated 30fps (33.33 ms) with re-entrancy guard
   simTimer = window.setInterval(async () => {
-    if (!activeEncoded || !simRunning) return;
-    simClockMs += 1000 / 30;
+    if (!activeEncoded || !simRunning || simBusy) return;
+    simBusy = true;
+    try {
+      simClockMs += 1000 / 30;
 
-    const rgba = synthesizeCameraFrame(activeEncoded, simClockMs, {
-      rotationDeg: Number(simRot.value),
-      tiltDeg: Number(simTilt.value),
-      tremorPx: Number(simTremor.value) / 10,
-      noiseSigma: Number(simNoise.value),
-      nightShift: Number(simNight.value) / 100,
-      glareIntensity: Number(simGlare.value) / 100,
-      chromaDepth: Number(optChroma.value) / 100,
-      lumAssist: Number(optLum.value) / 1000,
-      theme: optTheme.value === 'dark' ? 'dark' : 'light',
-    });
+      const rgba = synthesizeCameraFrame(activeEncoded, simClockMs, {
+        slotDurationMs: DEFAULT_SLOT_DURATION_MS,
+        rotationDeg: Number(simRot.value),
+        tiltDeg: Number(simTilt.value),
+        tremorPx: Number(simTremor.value) / 10,
+        noiseSigma: Number(simNoise.value),
+        nightShift: Number(simNight.value) / 100,
+        glareIntensity: Number(simGlare.value) / 100,
+        chromaDepth: Number(optChroma.value) / 100,
+        lumAssist: Number(optLum.value) / 1000,
+        theme: optTheme.value === 'dark' ? 'dark' : 'light',
+      });
 
-    const imgData = new ImageData(new Uint8ClampedArray(rgba), ROI_SIZE, ROI_SIZE);
-    simCamCtx.putImageData(imgData, 0, 0);
+      const imgData = new ImageData(new Uint8ClampedArray(rgba), ROI_SIZE, ROI_SIZE);
+      simCamCtx.putImageData(imgData, 0, 0);
 
-    const tel = await simDecoder.processFrame(rgba, simClockMs);
+      const tel = await simDecoder.processFrame(rgba, simClockMs);
 
-    // Draw dark canvas + B-G heatmap HUD
-    simHudCtx.fillStyle = '#0c0f18';
-    simHudCtx.fillRect(0, 0, ROI_SIZE, ROI_SIZE);
-    drawDebugHud(simHudCtx, ROI_SIZE, ROI_SIZE, tel, false);
+      // Draw dark canvas + B-G heatmap HUD
+      simHudCtx.fillStyle = '#0c0f18';
+      simHudCtx.fillRect(0, 0, ROI_SIZE, ROI_SIZE);
+      drawDebugHud(simHudCtx, ROI_SIZE, ROI_SIZE, tel, false);
 
-    simTelRot.textContent = tel.pilotLocked ? `${tel.rotationDeg.toFixed(0)}°` : '--°';
-    simTelSnr.textContent = tel.pilotSnr.toFixed(2);
-    simTelBlocks.textContent = `${tel.assembler.receivedCount} / ${tel.assembler.totalBlocks}`;
-    simTelTime.textContent = `${((performance.now() - simStartMs) / 1000).toFixed(1)}s`;
+      simTelRot.textContent = tel.pilotLocked ? `${tel.rotationDeg.toFixed(0)}°` : '--°';
+      simTelSnr.textContent = tel.pilotSnr.toFixed(2);
+      simTelBlocks.textContent = `${tel.assembler.receivedCount} / ${tel.assembler.totalBlocks}`;
+      simTelTime.textContent = `${((performance.now() - simStartMs) / 1000).toFixed(1)}s`;
 
-    if (tel.assembler.complete && tel.assembler.text !== null) {
-      simOutput.textContent = tel.assembler.text;
-      simStatus.textContent = '復号完了！';
-      simStatus.className = 'status-badge done';
+      if (tel.assembler.complete && tel.assembler.text !== null) {
+        simOutput.textContent = tel.assembler.text;
+        simStatus.textContent = '復号完了！';
+        simStatus.className = 'status-badge done';
+      }
+    } finally {
+      simBusy = false;
     }
   }, 33);
 });

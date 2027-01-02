@@ -16,9 +16,9 @@ import { OrbEllipse } from './cvPipeline.ts';
  * - A:    Pixel validity mask: 255 = valid particle pixel, 0 = specular glare / clipped / dark.
  */
 
-export const POLAR_WIDTH = 72;   // 5° angular bins (matches PILOT_BINS)
+export const POLAR_WIDTH = 120;  // 3° angular bins (exact divisor of 90°/30°/18° rings, matches PILOT_BINS)
 export const POLAR_HEIGHT = 12;  // 4 radial samples × 3 rings (Ring 0: rows 0..3, Ring 1: 4..7, Ring 2: 8..11)
-export const POLAR_BYTE_LENGTH = POLAR_WIDTH * POLAR_HEIGHT * 4; // 3,456 bytes
+export const POLAR_BYTE_LENGTH = POLAR_WIDTH * POLAR_HEIGHT * 4; // 5,760 bytes
 
 export interface PolarReadbackResult {
   polarRgba: Uint8ClampedArray;
@@ -100,7 +100,7 @@ void main() {
 
   // Validity mask: reject only truly saturated/clipped glare and crushed shadows
   // (non-clipped additive white glare cancels identically in R - G)
-  bool clippedGlare = (lum > 0.95 && chroma < 0.05) || (minC > 0.94);
+  bool clippedGlare = (lum > 0.95 && chroma < 0.05) || (minC > 0.94) || (uIsDarkBg < 0.5 && lum > 0.886 && chroma < 0.063);
   bool crushedDark = (uIsDarkBg > 0.5) && (lum < 0.035);
   float valid = (clippedGlare || crushedDark) ? 0.0 : 1.0;
 

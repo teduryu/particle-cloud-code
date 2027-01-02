@@ -101,7 +101,8 @@ async function runSingleTrial(
 
     // Measure raw zone BER & signed soft-decision margin on every fired slot
     if (tel.slotFired && tel.pilotLocked) {
-      // Decoder integrates over [timeMs - slotMs, timeMs], centered roughly half a slot earlier
+      // Diagnostic raw-BER alignment: decoder integrates over [timeMs - slotMs, timeMs],
+      // centered approximately half a slot earlier (static offset; small PLL jitter may shift boundary frames)
       const slotCenterMs = timeMs - slotMs * 0.5;
       const slotIdx =
         ((Math.floor(slotCenterMs / slotMs) % encoded.slots.length) + encoded.slots.length) %
@@ -174,7 +175,7 @@ async function evaluatePresetMultiTrial(
 const BENCH_TRIALS = Math.max(1, Number(process.env.BENCH_TRIALS ?? 3));
 const NOISE_STRESS_FRAMES = Math.max(60, Number(process.env.BENCH_NOISE_FRAMES ?? 300));
 
-describe('Phase 0 Realistic Optical Channel Benchmark Harness (v4.2 Baseline — Audited)', () => {
+describe('Realistic Optical Channel Benchmark Harness (v5 Phase 4 — Audited)', () => {
   it('is 100% deterministic for identical seeds and guards invalid parameters', async () => {
     const encoded = await encodeMessage('QuickStart!', 1, true);
     const preset = REALISTIC_BENCHMARK_PRESETS.find((p) => p.id === 'combined_stress_handheld')!;
@@ -219,7 +220,7 @@ describe('Phase 0 Realistic Optical Channel Benchmark Harness (v4.2 Baseline —
     const glare = byId.get('soft_specular_glare')!;
     const nightShift = byId.get('heavy_night_shift_awb')!;
 
-    // v4.2 baseline pass assertions
+    // Core v5 pass assertions
     expect(clean.passRate).toBe(1);
     expect(clean.medianTtfdSec).toBeLessThan(1.2);
     expect(clean.meanRawZoneBer).toBeLessThan(0.05);

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildDbpskStates,
   CarouselAssembler,
   decodeSuperframeSoft,
   deinterleaveSuperframe,
@@ -153,4 +154,100 @@ describe('v5 Multi-Block Superframe Protocol, Diagonal Interleaving, Chase-6 & 3
       expect(st.complete).toBe(false);
     }
   }, 30000);
+
+  it('buildDbpskStates doubles odd-parity carousels so cyclic wrap-around preserves exact DBPSK transitions', () => {
+    // 3 slots where zone 0 has bits [1, 0, 0] (odd parity = 1) and zone 1 has [1, 1, 0] (even parity = 2)
+    const slots = [
+      new Uint8Array([0xc0, 0, 0, 0]),
+      new Uint8Array([0x40, 0, 0, 0]),
+      new Uint8Array([0x00, 0, 0, 0]),
+    ];
+    const states = buildDbpskStates(slots);
+    // Odd-parity carousel doubles to 2*3 = 6 states so wrap (5 -> 0) stays 100% phase-continuous
+    expect(states.length).toBe(6);
+    for (let t = 0; t < states.length; t++) {
+      const prev = states[(t + states.length - 1) % states.length];
+      const curr = states[t];
+      const slot = slots[t % slots.length];
+      expect(curr.length).toBe(32);
+      // Every data zone (both odd-parity z=0 and even-parity z=1..31) matches exact DBPSK flip/hold across wrap 5 -> 0
+      for (let z = 0; z < 32; z++) {
+        const expectedBit = (slot[z >> 3] >> (7 - (z & 7))) & 1;
+        expect(curr[z] !== prev[z] ? 1 : 0).toBe(expectedBit);
+      }
+    }
+  });
+
+  it('switches cleanly between short RS(32,22) and standard RS(48,34) profiles without permanent lockout', async () => {
+    const shortMsg = await encodeMessage('Short-1!', 0, false, 'short');
+    const stdMsg = await encodeMessage('Standard-profile-payload-over-16-bytes!', 1, false, 'standard');
+    const shortMsg2 = await encodeMessage('Short-2!', 0, false, 'short'); // same msgId=0 as shortMsg!
+
+    const assembler = new CarouselAssembler();
+
+    // 1) Decode short
+    let st = assembler.getStatus();
+    for (const s of shortMsg.slots) st = await assembler.pushSlot(s);
+    expect(st.complete).toBe(true);
+    expect(st.text).toBe('Short-1!');
+    expect(st.activeProfile).toBe('short');
+
+    // 2) Immediately switch to standard without calling reset()
+    for (const s of stdMsg.slots) st = await assembler.pushSlot(s);
+    expect(st.complete).toBe(true);
+    expect(st.text).toBe('Standard-profile-payload-over-16-bytes!');
+    expect(st.activeProfile).toBe('standard');
+
+    // 3) Feed 2 miss/noise slots, then re-decode a new short message reusing msgId=0
+    const dummy = new Uint8Array([0x55, 0xaa, 0x55, 0xaa]);
+    await assembler.pushSlot(dummy);
+    await assembler.pushSlot(dummy);
+    for (const s of shortMsg2.slots) st = await assembler.pushSlot(s);
+    expect(st.complete).toBe(true);
+    expect(st.text).toBe('Short-2!');
+    expect(st.activeProfile).toBe('short');
+  });
+
+  it('recovers lockedShiftPhase automatically after a dropped slot shifts superframe alignment', async () => {
+    const msg = await encodeMessage('https://example.com/shift-recovery-test-payload', 2, false, 'standard');
+    expect(msg.totalBlocks).toBe(2);
+    const assembler = new CarouselAssembler();
+
+    // Decode block 0 cleanly (locks shiftPhase)
+    const S = msg.profile.slots;
+    for (let i = 0; i < S; i++) {
+      await assembler.pushSlot(msg.superframes[0].slice(i * 4, (i + 1) * 4));
+    }
+    expect(assembler.getStatus().receivedCount).toBe(1);
+
+    // Drop 1 slot between block 0 and block 1, then feed a dummy + full block 1
+    await assembler.pushSlot(new Uint8Array([1, 2, 3, 4]));
+    let st = assembler.getStatus();
+    for (let i = 0; i < S; i++) {
+      st = await assembler.pushSlot(msg.superframes[1].slice(i * 4, (i + 1) * 4));
+    }
+    expect(st.complete).toBe(true);
+    expect(st.text).toBe('https://example.com/shift-recovery-test-payload');
+  });
+
+  it('supports maximum totalBlocks = 64 header boundary and partial trailing parity groups', async () => {
+    // 64 * 28 = 1,792 bytes exact -> totalBlocks === 64 (standard profile, no compression)
+    const maxText = 'A'.repeat(64 * 28);
+    const encoded = await encodeMessage(maxText, 3, false, 'standard', false);
+    expect(encoded.totalBlocks).toBe(64);
+    expect(encoded.superframes.length).toBe(64);
+
+    // Verify block 0 and block 63 decode cleanly with totalBlocks === 64
+    const asm = new CarouselAssembler();
+    const S = encoded.profile.slots;
+    for (const sfIdx of [0, 63]) {
+      const sf = encoded.superframes[sfIdx];
+      for (let s = 0; s < S; s++) {
+        await asm.pushSlot(sf.slice(s * 4, (s + 1) * 4));
+      }
+    }
+    const status = asm.getStatus();
+    expect(status.totalBlocks).toBe(64);
+    expect(status.receivedCount).toBe(2);
+  });
 });

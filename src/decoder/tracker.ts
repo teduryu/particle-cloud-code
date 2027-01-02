@@ -398,7 +398,7 @@ export class PhaseWrappedPll {
               : 0.5;
         }
       }
-    } else if (this.dipFrames > 3) {
+    } else if (this.dipFrames > 2) {
       this.crossingArmed = false;
     }
 

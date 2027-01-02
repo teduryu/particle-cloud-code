@@ -33,10 +33,10 @@ import {
 } from './tracker.ts';
 
 export const ROI_SIZE = 128;
-export const PILOT_BINS = 72; // 5° angular resolution
+export const PILOT_BINS = 120; // 3° angular resolution (exact 30/10/6 bins per Ring 0/1/2 sector)
 
 const MAX_SAMPLES_PER_BIN = 64;
-const MAX_FRAME_BUFFER = 48;
+const MAX_FRAME_BUFFER = 72;
 const MAX_SOFT_SLOT_RING = 96;
 const RIM_RAYS = 36; // 10° angular rays for glare-immune outer-rim refinement
 
@@ -140,8 +140,16 @@ function tukeyBiweight1Pass(
   insertionSortInPlace(sortBuf, n);
   const med = medianSorted(sortBuf, n);
   if (n < 4) {
+    let sigma = 0;
+    if (n === 3) {
+      devBuf[0] = Math.abs(sortBuf[0] - med);
+      devBuf[1] = Math.abs(sortBuf[1] - med);
+      devBuf[2] = Math.abs(sortBuf[2] - med);
+      insertionSortInPlace(devBuf, 3);
+      sigma = 1.4826 * devBuf[1];
+    }
     outPair[0] = med;
-    outPair[1] = 0;
+    outPair[1] = sigma;
     return;
   }
 
@@ -177,14 +185,17 @@ function tukeyBiweight1Pass(
 
 function buildPilotTemplate(): Float32Array {
   const tmpl = new Float32Array(PILOT_BINS);
-  // Outer Ring 2 has 20 sectors (18° = 3.6 bins wide); use sub-bin centered triangular weights
+  // Outer Ring 2 has 20 sectors (18° = 6.0 bins wide at 120 bins); bins are centered at (bin + 0.5)
+  const halfBins = PILOT_BINS * 0.5;
   for (const deg of PILOT_ANGLES_DEG) {
-    const centerF = (deg / 360) * PILOT_BINS;
+    const centerF = (deg / 360) * PILOT_BINS - 0.5;
     const centerBin = Math.round(centerF);
-    for (let offset = -2; offset <= 2; offset++) {
+    for (let offset = -3; offset <= 3; offset++) {
       const bin = ((centerBin + offset) % PILOT_BINS + PILOT_BINS) % PILOT_BINS;
-      const dist = Math.abs(centerBin + offset - centerF);
-      const w = Math.max(0, 1 - dist / 2.0);
+      let d = bin - centerF;
+      if (d > halfBins) d -= PILOT_BINS;
+      else if (d < -halfBins) d += PILOT_BINS;
+      const w = Math.max(0, 1 - Math.abs(d) / 3.0);
       tmpl[bin] += w;
     }
   }
@@ -228,7 +239,7 @@ function evalPixelInkWeight(
 
   if (!isDarkBg) {
     // Reject soft non-clipped desaturated glare on Light Mode
-    if (lum > Math.max(225, bgLum * 0.94) && chroma < 10) return 0;
+    if (lum > Math.max(210, bgLum * 0.90) && chroma < 22) return 0;
     const dR = bgR - r;
     const dG = bgG - g;
     const dB = bgB - b;
@@ -435,7 +446,7 @@ export function fitOrbEllipse(rgba: Uint8ClampedArray, size = ROI_SIZE): OrbElli
 }
 
 /**
- * Orthogonal Pilot/Data Real-Time CV & Manchester Differential Decoder (v5.0 Phase 2).
+ * Orthogonal Pilot/Data Real-Time CV & DBPSK Differential Decoder (v5.0 Phase 4).
  *
  * - Zero-GC memory model: all ring buffers, robust-estimator scratch arrays, and PLL/RS
  *   working buffers are preallocated once at construction.
@@ -573,6 +584,8 @@ export class ParticleCloudDecoder {
   private softSlotHead = 0;
   private readonly avgSoft256 = new Float32Array(RS_PROFILE_SHORT.n * 8);
   private readonly avgSoft384 = new Float32Array(RS_PROFILE_STANDARD.n * 8);
+  private readonly bothProfiles = [RS_PROFILE_SHORT, RS_PROFILE_STANDARD] as const;
+  private readonly singleProfileScratch = [RS_PROFILE_SHORT];
 
   private lockedThetaRad = 0;
   private pilotLocked = false;
@@ -714,9 +727,9 @@ export class ParticleCloudDecoder {
         const minC = rC < gC ? (rC < bC ? rC : bC) : (gC < bC ? gC : bC);
         const chroma = maxC - minC;
 
-        // Reject only truly saturated/clipped glare and crushed shadows:
-        // non-clipped additive white glare (+g, +g, +g) cancels identically in (R - G)!
+        // Reject hard-clipped white glare and near-white soft-glare cores (glareSoftCap≈238)
         if ((lum > 242 && chroma < 12) || minC > 240) continue;
+        if (!isDarkBg && lum > Math.max(226, bgLum * 0.93) && chroma < 16) continue;
         if (isDarkBg && lum < 9) continue;
 
         // Pure Bayer R+2G opponent-chroma axis (99.8-100% carrier energy, immune to Night Shift B-loss)
@@ -763,7 +776,7 @@ export class ParticleCloudDecoder {
   }
 
   /**
-   * Unpack a GPU 72×12 RGBA8 polar-unwarp FBO buffer into the preallocated ring frame
+   * Unpack a GPU 120×12 RGBA8 polar-unwarp FBO buffer into the preallocated ring frame
    * using the same 1-pass Median + MAD + Tukey estimator.
    */
   private unpackPolarFrameRobust(polarRgba: Uint8ClampedArray, outFrame: BufferedFrame): void {
@@ -934,16 +947,16 @@ export class ParticleCloudDecoder {
           pilotAmp * 0.55,
           Math.min(pilotAmp * 1.45, 0.5 * this.zoneMaxEma[z])
         );
-        // Glare-washout erasure: only when a zone's local chroma depth collapses to
-        // near-zero (<15% of outer pilot chroma, e.g. buried inside a bright soft-glare core)
-        // scale its LLR down so GMD erasure RS + Chase-6 can erase it cleanly.
+        // Glare-washout erasure: when a zone's local chroma depth collapses relative to
+        // the outer pilots (even under Night Shift where |pilotDcEma|≈0.015), attenuate or
+        // erase its LLR so GMD erasure RS + Chase-6 erase glared zones instead of seeing false 0s.
         const pilotDcAbs = Math.abs(this.pilotDcEma);
         let glareScale = 1.0;
-        if (pilotDcAbs > 0.025) {
+        if (pilotDcAbs > 0.008) {
           const zoneDcAbs = 0.5 * (Math.abs(prevVal) + Math.abs(currVal));
-          const ratio = zoneDcAbs / (pilotDcAbs * 0.22);
+          const ratio = zoneDcAbs / (pilotDcAbs * 0.35);
           if (ratio < 1.0) {
-            glareScale = ratio * ratio;
+            glareScale = ratio < 0.35 ? 0.0 : ratio * ratio;
           }
         }
         this.zoneDiffs[z] = (diffMag - localHalfStep) * validRatio * glareScale;
@@ -993,7 +1006,7 @@ export class ParticleCloudDecoder {
   }
 
   /**
-   * Fast GPU path: decodes directly from a 72×12 RGBA8 polar-unwarp FBO buffer (3,456 B).
+   * Fast GPU path: decodes directly from a 120×12 RGBA8 polar-unwarp FBO buffer (5,760 B).
    */
   async processPolarFrame(
     polarRgba: Uint8ClampedArray,
@@ -1028,15 +1041,17 @@ export class ParticleCloudDecoder {
 
     const appliedK = Number.isFinite(ellipse.projK) ? ellipse.projK! : 0;
     const trackedEllipse = this.geomTracker.predict(ellipse, timeMs);
-    trackedEllipse.projK = appliedK;
+    if (this.geomTracker.getProjKConfidence() < 0.5) {
+      trackedEllipse.projK = appliedK;
+    }
     const frame = this.allocFrameSlot(timeMs);
     this.unpackPolarFrameRobust(polarRgba, frame);
-    return this.processBufferedFrame(trackedEllipse, timeMs);
+    return this.processBufferedFrame(trackedEllipse, timeMs, appliedK);
   }
 
   /**
    * Zero-GC glare-masked circular pilot cross-correlation for a candidate residual projective boost Δk.
-   * Writes 72 shift scores into `outDots` and [bestShift, bestAbsDot, snr, sumSq] into `this.pilotEvalOut`.
+   * Writes 120 shift scores into `outMag`/`outRe`/`outIm` and [bestShift, bestAbsDot, snr, sumSq] into `this.pilotEvalOut`.
    */
   private evalPilotForDeltaK(
     deltaK: number,
@@ -1112,7 +1127,7 @@ export class ParticleCloudDecoder {
     let bestShift = 0;
     let bestMag = 0;
     const isFullPilot = validCount === PILOT_BINS;
-    const hasEnoughPilot = validCount >= 24;
+    const hasEnoughPilot = validCount >= Math.floor(PILOT_BINS / 3);
 
     for (let shift = 0; shift < PILOT_BINS; shift++) {
       let dRe = 0;
@@ -1174,7 +1189,11 @@ export class ParticleCloudDecoder {
     this.pilotEvalOut[3] = sumSq;
   }
 
-  private async processBufferedFrame(ellipse: OrbEllipse, timeMs: number): Promise<FrameTelemetry> {
+  private async processBufferedFrame(
+    ellipse: OrbEllipse,
+    timeMs: number,
+    appliedKOverride?: number
+  ): Promise<FrameTelemetry> {
     this.lastProcessedTimeMs = timeMs;
     this.rsComp.observeFrameTime(timeMs);
 
@@ -1192,7 +1211,8 @@ export class ParticleCloudDecoder {
     // Precompute per-bin vertical ROI offset yFrac ∈ [-0.5, +0.5] with projective foreshortening
     const cosPhi = Math.cos(ellipse.phi);
     const sinPhi = Math.sin(ellipse.phi);
-    const appliedK = Math.max(-0.5, Math.min(0.5, Number.isFinite(ellipse.projK) ? ellipse.projK! : 0));
+    const rawAppliedK = appliedKOverride !== undefined ? appliedKOverride : (Number.isFinite(ellipse.projK) ? ellipse.projK! : 0);
+    const appliedK = Math.max(-0.5, Math.min(0.5, rawAppliedK));
     const hasAppliedProj = Math.abs(appliedK) > 1e-4;
     const s1k2App = hasAppliedProj ? Math.sqrt(Math.max(1e-6, 1 - appliedK * appliedK)) : 1.0;
     const invRoi = 1 / ROI_SIZE;
@@ -1516,7 +1536,13 @@ export class ParticleCloudDecoder {
       if (!st.complete && this.softSlotCount >= 16) {
         const n = this.softSlotCount;
         const activeProf = this.assembler.getActiveProfile();
-        const tryProfiles = activeProf ? [activeProf] : [RS_PROFILE_SHORT, RS_PROFILE_STANDARD];
+        let tryProfiles: readonly typeof RS_PROFILE_SHORT[];
+        if (activeProf) {
+          this.singleProfileScratch[0] = activeProf;
+          tryProfiles = this.singleProfileScratch;
+        } else {
+          tryProfiles = this.bothProfiles;
+        }
         let combinedOk = false;
 
         for (let pi = 0; pi < tryProfiles.length && !combinedOk; pi++) {

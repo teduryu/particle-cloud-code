@@ -310,7 +310,7 @@ export function rsDecodeWithErasures(
   }
   const n = received.length;
   const kData = n - nsym;
-  if (kData <= 0 || nsym < 2 || nsym > MAX_NSYM || n > MAX_N || erasureCount > nsym) {
+  if (kData <= 0 || nsym < 2 || nsym > MAX_NSYM || n > MAX_N) {
     return null;
   }
 
@@ -333,10 +333,12 @@ export function rsDecodeWithErasures(
   scratchGamma.fill(0, 0, nsym + 1);
   scratchGamma[0] = 1;
   scratchIsErasure.fill(0, 0, n);
+  const limit = Math.min(erasureCount, erasureByteIndices.length);
   let validE = 0;
-  for (let j = 0; j < erasureCount; j++) {
+  for (let j = 0; j < limit; j++) {
     const byteIdx = erasureByteIndices[j];
     if (byteIdx < 0 || byteIdx >= n || scratchIsErasure[byteIdx]) continue;
+    if (validE >= nsym) return null;
     scratchIsErasure[byteIdx] = 1;
     const p = n - 1 - byteIdx;
     const X = GF_EXP[p];
@@ -447,6 +449,7 @@ export function rsDecodeWithErasures(
 
   // 8. Forney magnitude evaluation at all (validE + L) positions
   for (let i = 0; i < n; i++) scratchCorrected[i] = received[i];
+  let actualCorrected = 0;
   for (let idx = 0; idx < totalDeg; idx++) {
     const p = scratchAllPos[idx];
     const Xk = GF_EXP[p];
@@ -469,7 +472,10 @@ export function rsDecodeWithErasures(
 
     if (den === 0) return null;
     const magnitude = gfDiv(gfMul(Xk, num), den);
-    scratchCorrected[n - 1 - p] ^= magnitude;
+    if (magnitude !== 0) {
+      scratchCorrected[n - 1 - p] ^= magnitude;
+      actualCorrected++;
+    }
   }
 
   // 9. Post-verification: all syndromes must now be zero
@@ -484,6 +490,6 @@ export function rsDecodeWithErasures(
 
   return {
     data: scratchCorrected.slice(0, kData),
-    errorsCorrected: totalDeg,
+    errorsCorrected: actualCorrected,
   };
 }

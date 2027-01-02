@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { crc24 } from '../src/core/crc24.ts';
 import {
   RS_PROFILE_SHORT,
   RS_PROFILE_STANDARD,
@@ -112,4 +113,63 @@ describe('Reed-Solomon v5 RS(32, 22) & RS(48, 34) over GF(2^8)', () => {
       }
     });
   }
+
+  it('handles rsDecodeWithErasures edge cases (duplicates, L=0, short array, >nsym, exact errorsCorrected)', () => {
+    const prof = RS_PROFILE_SHORT;
+    const msg = new Uint8Array(prof.k);
+    for (let i = 0; i < prof.k; i++) msg[i] = (i * 19 + 7) & 0xff;
+    const cw = rsEncode(msg, prof.nsym);
+
+    // 1) Duplicate erasure indices do not over-count validE and still decode cleanly
+    const dupCorrupted = cw.slice();
+    dupCorrupted[2] ^= 0x55;
+    dupCorrupted[9] ^= 0xaa;
+    const dupErasures = new Int32Array([2, 2, 9, 9, 2, 9, 2, 9, 2, 9, 2]);
+    const dupRes = rsDecodeWithErasures(dupCorrupted, prof.nsym, dupErasures, dupErasures.length);
+    expect(dupRes).not.toBeNull();
+    expect(Array.from(dupRes!.data)).toEqual(Array.from(msg));
+    expect(dupRes!.errorsCorrected).toBe(2);
+
+    // 2) erasureByteIndices.length < erasureCount is safely bounded
+    const shortRes = rsDecodeWithErasures(dupCorrupted, prof.nsym, new Int32Array([2, 9]), 20);
+    expect(shortRes).not.toBeNull();
+    expect(Array.from(shortRes!.data)).toEqual(Array.from(msg));
+    expect(shortRes!.errorsCorrected).toBe(2);
+
+    // 3) Erased positions that actually hold zero error are NOT counted in errorsCorrected
+    const zeroErrErasures = new Int32Array([0, 2, 5, 9]);
+    const exactRes = rsDecodeWithErasures(dupCorrupted, prof.nsym, zeroErrErasures, zeroErrErasures.length);
+    expect(exactRes).not.toBeNull();
+    expect(exactRes!.errorsCorrected).toBe(2);
+
+    // 4) Pure zero-erasure (L=0) clean codeword returns 0 errors
+    const cleanRes = rsDecodeWithErasures(cw, prof.nsym, new Int32Array(0), 0);
+    expect(cleanRes).not.toBeNull();
+    expect(cleanRes!.errorsCorrected).toBe(0);
+
+    // 5) > nsym distinct erasures returns null
+    const tooMany = new Int32Array(prof.nsym + 1);
+    for (let i = 0; i < tooMany.length; i++) tooMany[i] = i;
+    expect(rsDecodeWithErasures(dupCorrupted, prof.nsym, tooMany, tooMany.length)).toBeNull();
+  });
+});
+
+describe('RFC 4880 CRC-24 (poly 0x864CFB, init 0xB704CE)', () => {
+  it('matches official RFC 4880 check vector "123456789" -> 0x21CF02 and empty -> 0xB704CE', () => {
+    const checkBytes = new TextEncoder().encode('123456789');
+    expect(crc24(checkBytes)).toBe(0x21cf02);
+    expect(crc24(new Uint8Array(0))).toBe(0xb704ce);
+
+    // Slice offset/length equivalence
+    const padded = new Uint8Array([0xaa, 0xbb, ...checkBytes, 0xcc]);
+    expect(crc24(padded, 2, checkBytes.length)).toBe(0x21cf02);
+  });
+
+  it('throws RangeError on out-of-bounds offset or length', () => {
+    const buf = new Uint8Array([1, 2, 3, 4]);
+    expect(() => crc24(buf, -1, 2)).toThrow(RangeError);
+    expect(() => crc24(buf, 0, -1)).toThrow(RangeError);
+    expect(() => crc24(buf, 2, 3)).toThrow(RangeError);
+    expect(() => crc24(buf, 5, 0)).toThrow(RangeError);
+  });
 });

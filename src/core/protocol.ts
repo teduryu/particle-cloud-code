@@ -428,7 +428,8 @@ export function decodeSuperframeSoft(
   profile: RsProfile = softBits.length === RS_PROFILE_STANDARD.n * 8
     ? RS_PROFILE_STANDARD
     : RS_PROFILE_SHORT,
-  chaseDepth: 4 | 6 = 4
+  chaseDepth: 4 | 6 = 4,
+  allowGmd = true
 ): DecodedBlock | null {
   const numBits = profile.n * 8;
   if (softBits.length !== numBits) return null;
@@ -480,10 +481,12 @@ export function decodeSuperframeSoft(
     if (decoded) return decoded;
   }
 
+  if (!allowGmd) return null;
+
   // Generalized Minimum Distance (GMD) errors-and-erasures RS decoding:
   // Rank codeword bytes by minimum |softBit| reliability and try erasing the
-  // 2, 4, 6, ..., nsym least-reliable bytes (corrects 2v + e <= nsym, e.g. up to
-  // 10 glared bytes in RS(32,22) or 14 in RS(48,34)), gated by CRC-24.
+  // 2, 4, ..., nsym - 2 least-reliable bytes (preserving >=2 parity bytes for
+  // algebraic syndrome checking in addition to CRC-24).
   const slots = profile.slots;
   const n = profile.n;
   const nsym = profile.nsym;
@@ -521,7 +524,8 @@ export function decodeSuperframeSoft(
     }
   }
 
-  for (let e = 2; e <= nsym; e += 2) {
+  const maxErasures = Math.max(0, nsym - 2);
+  for (let e = 2; e <= maxErasures; e += 2) {
     const decoded = decodeSuperframe(hard, profile, erasureIdxScratch, e);
     if (decoded) return decoded;
   }
@@ -544,6 +548,8 @@ export class CarouselAssembler {
   private parityBlocks = new Map<number, { payload: Uint8Array; lenXor: number }>();
   private completedText: string | null = null;
   private lastErrorsCorrected = 0;
+  private consecutiveMisses = 0;
+  private decompressionFailed = false;
 
   private readonly alignedSoft32 = new Float32Array(RS_PROFILE_SHORT.n * 8);
   private readonly alignedSoft48 = new Float32Array(RS_PROFILE_STANDARD.n * 8);
@@ -563,6 +569,8 @@ export class CarouselAssembler {
     this.parityBlocks.clear();
     this.completedText = null;
     this.lastErrorsCorrected = 0;
+    this.consecutiveMisses = 0;
+    this.decompressionFailed = false;
   }
 
   getActiveProfile(): RsProfile | null {
@@ -580,9 +588,15 @@ export class CarouselAssembler {
       this.slotRing.shift();
     }
 
-    const profilesToTry: RsProfile[] = this.activeProfile
-      ? [this.activeProfile]
-      : [RS_PROFILE_SHORT, RS_PROFILE_STANDARD];
+    const tryBoth =
+      this.activeProfile === null ||
+      this.completedText !== null ||
+      this.consecutiveMisses >= 16;
+    const profilesToTry: readonly RsProfile[] = tryBoth
+      ? this.activeProfile?.id === RS_PROFILE_STANDARD.id
+        ? [RS_PROFILE_STANDARD, RS_PROFILE_SHORT]
+        : [RS_PROFILE_SHORT, RS_PROFILE_STANDARD]
+      : [this.activeProfile!];
 
     for (const prof of profilesToTry) {
       if (this.slotRing.length < prof.slots) continue;
@@ -604,6 +618,7 @@ export class CarouselAssembler {
       }
     }
 
+    this.consecutiveMisses++;
     return this.getStatus();
   }
 
@@ -617,10 +632,17 @@ export class CarouselAssembler {
       this.softRing.shift();
     }
 
-    const profilesToTry: RsProfile[] = this.activeProfile
-      ? [this.activeProfile]
-      : [RS_PROFILE_SHORT, RS_PROFILE_STANDARD];
+    const tryBoth =
+      this.activeProfile === null ||
+      this.completedText !== null ||
+      this.consecutiveMisses >= 16;
+    const profilesToTry: readonly RsProfile[] = tryBoth
+      ? this.activeProfile?.id === RS_PROFILE_STANDARD.id
+        ? [RS_PROFILE_STANDARD, RS_PROFILE_SHORT]
+        : [RS_PROFILE_SHORT, RS_PROFILE_STANDARD]
+      : [this.activeProfile!];
 
+    let anyDecoded = false;
     for (const prof of profilesToTry) {
       if (this.softRing.length < prof.slots) continue;
       const startOff = this.softRing.length - prof.slots;
@@ -629,7 +651,13 @@ export class CarouselAssembler {
         winBuf.set(this.softRing[startOff + i], i * DATA_ZONES);
       }
       const ok = await this.tryDecodeSoftWindow(winBuf, prof, pilotLocked);
-      if (ok) break;
+      if (ok) {
+        anyDecoded = true;
+        break;
+      }
+    }
+    if (!anyDecoded) {
+      this.consecutiveMisses++;
     }
 
     return this.getStatus();
@@ -656,20 +684,20 @@ export class CarouselAssembler {
         const srcOff = ((lockedShift + i) % S) * DATA_ZONES;
         aligned.set(softWindow.subarray(srcOff, srcOff + DATA_ZONES), i * DATA_ZONES);
       }
-      const decoded = decodeSuperframeSoft(aligned, profile, pilotLocked ? 6 : 4);
+      const decoded = decodeSuperframeSoft(aligned, profile, pilotLocked ? 6 : 4, pilotLocked);
       if (decoded) {
         await this.acceptBlock(decoded);
         return true;
       }
     }
 
-    // 2. Fallback: Chase-4 across all S cyclic shifts
+    // 2. Fallback: Chase-4 across all S cyclic shifts (GMD erasures enabled only when pilotLocked)
     for (let shift = 0; shift < S; shift++) {
       for (let i = 0; i < S; i++) {
         const srcOff = ((shift + i) % S) * DATA_ZONES;
         aligned.set(softWindow.subarray(srcOff, srcOff + DATA_ZONES), i * DATA_ZONES);
       }
-      const decoded = decodeSuperframeSoft(aligned, profile, 4);
+      const decoded = decodeSuperframeSoft(aligned, profile, 4, pilotLocked);
       if (decoded) {
         this.lockedShiftPhase = (((this.totalSlotsPushed - S + shift) % S) + S) % S;
         await this.acceptBlock(decoded);
@@ -736,18 +764,26 @@ export class CarouselAssembler {
   }
 
   private async acceptBlock(block: DecodedBlock): Promise<void> {
+    const prevMisses = this.consecutiveMisses;
+    this.consecutiveMisses = 0;
     this.lastErrorsCorrected = block.errorsCorrected;
 
-    if (
+    const headerChanged =
       this.activeMsgId !== null &&
       (this.activeMsgId !== block.msgId ||
         this.totalBlocks !== block.totalBlocks ||
         this.activeFlags !== block.flags ||
-        this.activeProfile?.id !== block.profile.id)
-    ) {
+        this.activeProfile?.id !== block.profile.id);
+    const freshAfterComplete = this.completedText !== null && prevMisses >= 2;
+
+    if (headerChanged || freshAfterComplete) {
       this.blocks.clear();
       this.parityBlocks.clear();
       this.completedText = null;
+      this.decompressionFailed = false;
+      if (this.activeProfile?.id !== block.profile.id) {
+        this.lockedShiftPhase = null;
+      }
     }
 
     this.activeMsgId = block.msgId;
@@ -755,18 +791,44 @@ export class CarouselAssembler {
     this.activeProfile = block.profile;
     this.totalBlocks = block.totalBlocks;
 
+    let addedNewData = false;
     if (block.isParity) {
-      this.parityBlocks.set(block.blockIndex, {
-        payload: block.payload,
-        lenXor: block.chunkLen,
-      });
+      if (!this.parityBlocks.has(block.blockIndex)) {
+        this.parityBlocks.set(block.blockIndex, {
+          payload: block.payload,
+          lenXor: block.chunkLen,
+        });
+        addedNewData = true;
+      }
     } else {
+      const existing = this.blocks.get(block.blockIndex);
+      if (!existing || existing.length !== block.payload.length) {
+        addedNewData = true;
+      } else {
+        for (let i = 0; i < existing.length; i++) {
+          if (existing[i] !== block.payload[i]) {
+            addedNewData = true;
+            break;
+          }
+        }
+      }
       this.blocks.set(block.blockIndex, block.payload);
     }
 
+    const beforeSize = this.blocks.size;
     this.tryRecoverParityGroups();
+    if (this.blocks.size > beforeSize) {
+      addedNewData = true;
+    }
+    if (addedNewData) {
+      this.decompressionFailed = false;
+    }
 
-    if (this.blocks.size === this.totalBlocks && this.completedText === null) {
+    if (
+      this.blocks.size === this.totalBlocks &&
+      this.completedText === null &&
+      !this.decompressionFailed
+    ) {
       let totalLen = 0;
       for (let i = 0; i < this.totalBlocks; i++) {
         totalLen += this.blocks.get(i)!.length;
@@ -785,6 +847,8 @@ export class CarouselAssembler {
       }
       if (finalBytes) {
         this.completedText = new TextDecoder().decode(finalBytes);
+      } else {
+        this.decompressionFailed = true;
       }
     }
   }
