@@ -522,3 +522,29 @@ textarea:focus {
   color: var(--muted);
   text-align: center;
 }
+
+.inline-error {
+  margin: 0;
+  font-size: 0.82rem;
+  color: #ff3b30;
+}
+
+.app-footer {
+  margin-top: 22px;
+  display: flex;
+  justify-content: center;
+}
+
+.footer-dev-link {
+  font-size: 0.76rem;
+  color: var(--muted);
+  text-decoration: none;
+  padding: 6px 12px;
+  border-radius: 999px;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.footer-dev-link:hover {
+  background: rgba(118, 118, 128, 0.12);
+  color: var(--text);
+}

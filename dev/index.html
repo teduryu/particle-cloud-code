@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>Particle Cloud Code /dev — 開発・検証コンソール</title>
+    <link rel="stylesheet" href="/src/style.css" />
+    <link rel="stylesheet" href="/src/dev.css" />
+  </head>
+  <body>
+    <div class="app-shell dev-shell">
+      <header class="dev-header">
+        <div class="dev-brand">
+          <span class="dev-badge">/dev</span>
+          <span class="dev-title">Particle Cloud Code 検証コンソール</span>
+        </div>
+
+        <nav class="segmented-tabs" role="tablist" aria-label="検証モード切替">
+          <button class="tab-btn active" data-tab="emit" role="tab" aria-selected="true">送信設定</button>
+          <button class="tab-btn" data-tab="scan" role="tab" aria-selected="false">実機カメラ診断</button>
+          <button class="tab-btn" data-tab="loopback" role="tab" aria-selected="false">ループバック検証</button>
+        </nav>
+
+        <a class="back-link" href="../">← メインへ</a>
+      </header>
+
+      <main class="main-content">
+        <!-- TAB 1: EMIT LAB -->
+        <section id="panel-emit" class="panel active" role="tabpanel">
+          <div class="orb-stage" id="emit-stage">
+            <div class="apple-sheet-head">
+              <h1 class="apple-sheet-title">送信パターン検証</h1>
+              <p class="orb-caption" id="emit-caption">
+                プリセットや変調パラメータを変更して実機・ループバック検証を行えます。
+              </p>
+            </div>
+            <canvas id="orb-canvas" width="680" height="680" aria-label="パーティクルクラウド送信画面"></canvas>
+          </div>
+
+          <div class="control-card">
+            <div class="result-header">
+              <label class="field-label" for="emit-text">送信ペイロード（長文・UTF-8対応）</label>
+              <button id="btn-copy-emit-json" class="chip-btn" type="button">エンコードJSONコピー</button>
+            </div>
+            <textarea
+              id="emit-text"
+              rows="2"
+              placeholder="任意のURLやメッセージを入力..."
+            >https://teduryu.github.io/particle-cloud-code/</textarea>
+
+            <div class="preset-row" aria-label="テストペイロードプリセット">
+              <button class="chip-btn" type="button" data-payload="https://teduryu.github.io/particle-cloud-code/">標準URL</button>
+              <button class="chip-btn" type="button" data-payload="HELLO-PCC-V5.3!">短文ASCII (15B)</button>
+              <button class="chip-btn" type="button" data-payload="こんにちは！パーティクルクラウド検証テスト">日本語UTF-8</button>
+              <button class="chip-btn" type="button" data-payload="https://teduryu.github.io/particle-cloud-code/?session=dev-bench-01&amp;mode=multiblock&amp;note=長いテキストを複数ブロックとRS誤り訂正で転送するマルチブロック検証ペイロードです">長文マルチブロック</button>
+            </div>
+
+            <div class="stats-row" id="emit-stats">
+              <span class="stat-pill" id="stat-bytes">0 B</span>
+              <span class="stat-pill" id="stat-profile">profile: --</span>
+              <span class="stat-pill" id="stat-blocks">0 ブロック</span>
+              <span class="stat-pill" id="stat-slots">0 slots</span>
+              <span class="stat-pill" id="stat-eta">推定 0.0 秒</span>
+              <span class="stat-pill" id="stat-carousel">Block 1 / 1</span>
+            </div>
+
+            <div class="controls-grid">
+              <div class="control-item">
+                <label for="opt-theme">外観モード</label>
+                <select id="opt-theme">
+                  <option value="light" selected>ライト（Apple公式標準）</option>
+                  <option value="dark">ダーク（OLEDブラック）</option>
+                </select>
+              </div>
+              <div class="control-item">
+                <label for="opt-chroma">色度変調深度: <strong id="val-chroma">100%</strong></label>
+                <input id="opt-chroma" type="range" min="30" max="100" value="100" />
+              </div>
+              <div class="control-item">
+                <label for="opt-lum">輝度アシスト (WCAG≤4%): <strong id="val-lum">0.0%</strong></label>
+                <input id="opt-lum" type="range" min="0" max="40" value="0" />
+              </div>
+              <div class="control-item checkbox-item">
+                <label>
+                  <input id="opt-reduced" type="checkbox" />
+                  視差効果を減らす（静止表示）
+                </label>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: CAMERA DIAGNOSTICS LAB -->
+        <section id="panel-scan" class="panel" role="tabpanel">
+          <div class="scanner-stage">
+            <div class="apple-sheet-head dark-head">
+              <h2 class="apple-sheet-title">実機カメラ診断</h2>
+              <p class="apple-sheet-sub" id="scan-hint">
+                パターンを円の中に合わせてください（距離 20〜30cm）
+              </p>
+            </div>
+
+            <div class="viewfinder-wrap" id="viewfinder-wrap">
+              <video id="scan-video" playsinline muted autoplay></video>
+              <canvas id="scan-overlay" width="256" height="256"></canvas>
+              <svg class="viewfinder-ring" viewBox="0 0 220 220" aria-hidden="true">
+                <circle class="ring-track" cx="110" cy="110" r="102" />
+                <circle id="scan-progress-arc" class="ring-progress" cx="110" cy="110" r="102" />
+              </svg>
+              <div class="viewfinder-check" aria-hidden="true">
+                <svg viewBox="0 0 64 64" width="64" height="64">
+                  <circle class="check-circle" cx="32" cy="32" r="28" />
+                  <path class="check-mark" d="M20 33.5 L28.5 42 L45 24" />
+                </svg>
+              </div>
+            </div>
+
+            <div class="scanner-actions">
+              <button id="btn-start-scan" class="primary-btn">カメラを起動</button>
+              <button id="btn-stop-scan" class="secondary-btn dark-sec" disabled>停止</button>
+              <button id="btn-reset-scan" class="secondary-btn dark-sec">リセット</button>
+              <label class="hud-toggle">
+                <input id="opt-hud" type="checkbox" checked />
+                デバッグHUD
+              </label>
+            </div>
+          </div>
+
+          <!-- One-click Dev Export Bar -->
+          <div class="export-bar">
+            <span class="export-bar-title">開発データ取得（直近120フレーム統計 + カメラ設定 + イベントログ）</span>
+            <div class="export-bar-actions">
+              <button id="btn-copy-diag" class="export-btn accent" type="button">診断JSONをコピー</button>
+              <button id="btn-download-diag" class="export-btn" type="button">JSON保存</button>
+              <button id="btn-copy-log" class="export-btn" type="button">ログコピー</button>
+            </div>
+          </div>
+
+          <!-- Live Signal Visualizers -->
+          <div class="viz-grid">
+            <div class="viz-card">
+              <canvas id="chart-sparkline" width="360" height="112"></canvas>
+            </div>
+            <div class="viz-card">
+              <canvas id="chart-pilot-ring" width="360" height="112"></canvas>
+            </div>
+            <div class="viz-card">
+              <canvas id="chart-zone-bars" width="360" height="112"></canvas>
+            </div>
+          </div>
+
+          <!-- Structured Telemetry Cards -->
+          <div class="diag-grid">
+            <div class="diag-card">
+              <h3>パイプライン / カメラ</h3>
+              <dl class="kv-list">
+                <dt>解像度</dt><dd id="kv-res">--</dd>
+                <dt>実測FPS / Slots/s</dt><dd id="kv-fps">0.0 / 0.0</dd>
+                <dt>Unwarp方式</dt><dd id="kv-unwarp">--</dd>
+                <dt>キャプチャ / Drop</dt><dd id="kv-capture">--</dd>
+                <dt>AF / AE / WB</dt><dd id="kv-track">--</dd>
+              </dl>
+            </div>
+
+            <div class="diag-card">
+              <h3>楕円・ジオメトリ</h3>
+              <dl class="kv-list">
+                <dt>検出 / 中心</dt><dd id="kv-ellipse">--</dd>
+                <dt>半径 (a, b) / 比</dt><dd id="kv-axes">--</dd>
+                <dt>傾き φ / projK</dt><dd id="kv-proj">--</dd>
+                <dt>inkStrength</dt><dd id="kv-ink">--</dd>
+                <dt>背景輝度 / RGB</dt><dd id="kv-bg">--</dd>
+              </dl>
+            </div>
+
+            <div class="diag-card">
+              <h3>パイロット・復調</h3>
+              <dl class="kv-list">
+                <dt>回転ロック</dt><dd id="tel-rot">--°</dd>
+                <dt>SNR (現在/平均/最大)</dt><dd id="tel-snr">0.00</dd>
+                <dt>Pilot Amp / 1s比</dt><dd id="kv-amp">--</dd>
+                <dt>ロック率 / 回転σ</dt><dd id="kv-lock-stats">--</dd>
+                <dt>TTFL / TTFD</dt><dd id="kv-timing">--</dd>
+              </dl>
+            </div>
+
+            <div class="diag-card">
+              <h3>プロトコル / RS</h3>
+              <dl class="kv-list">
+                <dt>ステータス</dt><dd><span class="status-badge" id="scan-status-badge">待機中</span></dd>
+                <dt>Profile / msgId</dt><dd id="kv-proto">--</dd>
+                <dt>ブロック受信</dt><dd id="tel-blocks">0 / 0</dd>
+                <dt>最終RS訂正</dt><dd id="tel-rs">0 B</dd>
+                <dt>累計フレーム/スロット</dt><dd id="kv-totals">0 / 0</dd>
+              </dl>
+            </div>
+          </div>
+
+          <div class="control-card" id="scan-result-card">
+            <div class="result-header">
+              <h2>読み取り結果 &amp; ブロック進捗</h2>
+              <div class="result-actions">
+                <button id="btn-copy-result" class="secondary-btn" disabled>コピー</button>
+                <a id="btn-open-url" class="primary-btn disabled" href="#" target="_blank" rel="noopener noreferrer">URLを開く</a>
+              </div>
+            </div>
+            <div class="block-pills" id="scan-block-pills"></div>
+            <pre class="decoded-output" id="scan-output">ここに読み取ったテキストが表示されます</pre>
+          </div>
+
+          <div class="control-card">
+            <div class="result-header">
+              <h2>セッションイベントログ</h2>
+              <button id="btn-clear-log" class="chip-btn" type="button">ログクリア</button>
+            </div>
+            <pre class="event-log" id="dev-event-log">待機中…</pre>
+          </div>
+        </section>
+
+        <!-- TAB 3: LOOPBACK SIMULATOR -->
+        <section id="panel-loopback" class="panel" role="tabpanel">
+          <div class="loopback-viz-grid">
+            <div class="sim-view-card">
+              <h3>擬似カメラ映像（128×128 ROI）</h3>
+              <canvas id="sim-camera-canvas" width="128" height="128"></canvas>
+              <p class="mini-note">回転・傾斜・手ブレ・Night Shift・反射グレア・ノイズを合成</p>
+            </div>
+            <div class="sim-view-card">
+              <h3>クロマ時間差分ヒートマップ</h3>
+              <canvas id="sim-hud-canvas" width="128" height="128"></canvas>
+              <p class="mini-note">黄枠＝4パイロット / 青・赤＝32データゾーン</p>
+            </div>
+            <div class="sim-view-card">
+              <h3>120-bin パイロット波形</h3>
+              <canvas id="sim-pilot-canvas" width="210" height="210"></canvas>
+              <p class="mini-note">黄縦線＝検出回転角の4パイロット位置</p>
+            </div>
+          </div>
+
+          <div class="control-card">
+            <div class="scanner-actions">
+              <button id="btn-sim-toggle" class="primary-btn">シミュレーション開始</button>
+              <button id="btn-sim-reset" class="secondary-btn">デコーダリセット</button>
+              <label class="inline-select-label">
+                FPS:
+                <select id="sim-fps">
+                  <option value="30" selected>30 fps</option>
+                  <option value="60">60 fps</option>
+                </select>
+              </label>
+              <button id="btn-copy-sim-json" class="chip-btn" type="button">検証JSONコピー</button>
+              <span class="status-badge" id="sim-status">停止中</span>
+            </div>
+
+            <div class="preset-row" aria-label="シミュレーションプリセット">
+              <button class="chip-btn" type="button" data-sim-preset="clean">Clean Baseline</button>
+              <button class="chip-btn" type="button" data-sim-preset="tilt30">Steep Tilt 30°</button>
+              <button class="chip-btn" type="button" data-sim-preset="night">Heavy Night Shift</button>
+              <button class="chip-btn" type="button" data-sim-preset="dim">Indoor Dim</button>
+              <button class="chip-btn" type="button" data-sim-preset="stress">Glare + Tremor</button>
+            </div>
+
+            <div class="controls-grid">
+              <div class="control-item">
+                <label for="sim-rot">回転角: <strong id="val-sim-rot">135°</strong></label>
+                <input id="sim-rot" type="range" min="0" max="359" value="135" />
+              </div>
+              <div class="control-item">
+                <label for="sim-tilt">斜め傾き: <strong id="val-sim-tilt">20°</strong></label>
+                <input id="sim-tilt" type="range" min="0" max="35" value="20" />
+              </div>
+              <div class="control-item">
+                <label for="sim-tremor">手ブレ: <strong id="val-sim-tremor">3.5 px</strong></label>
+                <input id="sim-tremor" type="range" min="0" max="80" value="35" />
+              </div>
+              <div class="control-item">
+                <label for="sim-noise">ノイズ σ: <strong id="val-sim-noise">6</strong></label>
+                <input id="sim-noise" type="range" min="0" max="20" value="6" />
+              </div>
+              <div class="control-item">
+                <label for="sim-night">Night Shift: <strong id="val-sim-night">0%</strong></label>
+                <input id="sim-night" type="range" min="0" max="100" value="0" />
+              </div>
+              <div class="control-item">
+                <label for="sim-glare">反射グレア: <strong id="val-sim-glare">0%</strong></label>
+                <input id="sim-glare" type="range" min="0" max="100" value="0" />
+              </div>
+            </div>
+
+            <div class="telemetry-row">
+              <span>推定回転: <strong id="sim-tel-rot">--°</strong></span>
+              <span>パイロットSNR: <strong id="sim-tel-snr">0.0</strong></span>
+              <span>Amp: <strong id="sim-tel-amp">0.000</strong></span>
+              <span>進捗: <strong id="sim-tel-blocks">0 / 0</strong></span>
+              <span>RS訂正: <strong id="sim-tel-rs">0 B</strong></span>
+              <span>経過: <strong id="sim-tel-time">0.0s</strong></span>
+            </div>
+            <pre class="decoded-output" id="sim-output">送信設定タブの文字列を擬似光学チャネル経由でリアルタイム復号します</pre>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="/src/dev.ts"></script>
+  </body>
+</html>
