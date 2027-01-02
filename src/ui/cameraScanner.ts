@@ -338,11 +338,11 @@ export class CameraScannerController {
     }
 
     if (!this.completed && !this.busy && this.video.readyState >= 2 && this.video.videoWidth > 0) {
-      const useGpuPolar =
-        this.gpuUnwarper !== null && this.lastValidEllipse !== null && this.polarFrameCounter % 6 !== 0;
+      const hasGpuAndEllipse = this.gpuUnwarper !== null && this.lastValidEllipse !== null;
+      const isGeomSyncTick = this.polarFrameCounter % 10 === 0;
       this.polarFrameCounter++;
 
-      if (useGpuPolar) {
+      if (hasGpuAndEllipse) {
         const polar = this.gpuUnwarper!.capturePolarFrame(
           this.video,
           frameTimeMs,
@@ -352,15 +352,38 @@ export class CameraScannerController {
         if (polar) {
           this.lastDispatchUsedGpuPolar = true;
           this.busy = true;
-          this.worker.postMessage(
-            {
-              type: 'polarFrame',
-              buffer: polar.polarRgba.buffer,
-              timeMs: polar.timeMs,
-              ellipse: polar.ellipse,
-            },
-            [polar.polarRgba.buffer]
-          );
+          if (isGeomSyncTick) {
+            // Geometry-only 128×128 ROI sync paired with full-res GPU polar frame:
+            // keeps 100% of signal frames in the decoder buffer on the exact same GPU shader.
+            const vw = this.video.videoWidth;
+            const vh = this.video.videoHeight;
+            const side = Math.min(vw, vh);
+            const sx = (vw - side) * 0.5;
+            const sy = (vh - side) * 0.5;
+            this.roiCtx.drawImage(this.video, sx, sy, side, side, 0, 0, ROI_SIZE, ROI_SIZE);
+            const imgData = this.roiCtx.getImageData(0, 0, ROI_SIZE, ROI_SIZE);
+            this.worker.postMessage(
+              {
+                type: 'syncPolarFrame',
+                roiBuffer: imgData.data.buffer,
+                roiSize: ROI_SIZE,
+                polarBuffer: polar.polarRgba.buffer,
+                timeMs: polar.timeMs,
+                ellipse: polar.ellipse,
+              },
+              [imgData.data.buffer, polar.polarRgba.buffer]
+            );
+          } else {
+            this.worker.postMessage(
+              {
+                type: 'polarFrame',
+                buffer: polar.polarRgba.buffer,
+                timeMs: polar.timeMs,
+                ellipse: polar.ellipse,
+              },
+              [polar.polarRgba.buffer]
+            );
+          }
         }
       } else {
         this.gpuUnwarper?.resetPbo();

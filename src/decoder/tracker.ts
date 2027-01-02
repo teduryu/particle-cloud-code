@@ -49,6 +49,7 @@ export class GeometryKalmanTracker {
   // Tracked signed projective boost k along minor axis (-sin(phi), cos(phi))
   private projK = 0;
   private projKConfidence = 0;
+  private projKLockedAr = 1.0;
 
   // Preallocated output ellipse (zero-GC hot path)
   private readonly outEllipse: OrbEllipse = {
@@ -81,6 +82,7 @@ export class GeometryKalmanTracker {
     this.prevEcc = 0;
     this.projK = 0;
     this.projKConfidence = 0;
+    this.projKLockedAr = 1.0;
   }
 
   getProjK(): number {
@@ -158,6 +160,7 @@ export class GeometryKalmanTracker {
       this.prevEcc = 1 - Math.min(1, this.b / Math.max(1, this.a));
       this.projK = 0;
       this.projKConfidence = 0;
+      this.projKLockedAr = meas.aspectRatio;
       this.initialized = true;
       this.lastTimeMs = timeMs;
       return this.fillOut(meas, meas.aspectRatio);
@@ -245,8 +248,10 @@ export class GeometryKalmanTracker {
       if (Math.abs(this.projK) > maxPhysK) {
         this.projK = Math.sign(this.projK) * (0.75 * Math.abs(this.projK) + 0.25 * maxPhysK);
       }
-      if (Math.abs(ecc - prevEccBefore) > 0.06) {
-        this.projKConfidence = Math.min(this.projKConfidence, 0.35);
+      // Relax projK lock whenever cumulative aspect-ratio change exceeds 0.06
+      // (catches slow user posture transitions like AR=0.74 -> AR=0.94 over 1-2s).
+      if (this.projKConfidence >= 0.5 && Math.abs(aspectRatio - this.projKLockedAr) > 0.06) {
+        this.projKConfidence = 0.35;
       }
     }
 
@@ -264,6 +269,7 @@ export class GeometryKalmanTracker {
       // Fast acquisition lock on first confident Stage-B detection
       this.projK = targetK;
       this.projKConfidence = 1.0;
+      this.projKLockedAr = this.b / Math.max(1, this.a);
     } else {
       const alpha = snr > 1.7 ? 0.35 : 0.20;
       this.projK = Math.max(-0.48, Math.min(0.48, (1 - alpha) * this.projK + alpha * targetK));

@@ -613,6 +613,10 @@ export class ParticleCloudDecoder {
   private pilotLocked = false;
   private rotJumpStreak = 0;
   private rotJumpTargetRad = 0;
+  private invalidEllipseStreak = 0;
+  private lockAcquireStreak = 0;
+  private lowSnrStreak = 0;
+  private rotDisagreeStreak = 0;
 
   constructor(slotDurationMs = DEFAULT_SLOT_DURATION_MS) {
     this.slotDurationMs = slotDurationMs;
@@ -649,6 +653,10 @@ export class ParticleCloudDecoder {
     this.pilotLocked = false;
     this.rotJumpStreak = 0;
     this.rotJumpTargetRad = 0;
+    this.invalidEllipseStreak = 0;
+    this.lockAcquireStreak = 0;
+    this.lowSnrStreak = 0;
+    this.rotDisagreeStreak = 0;
     this.lastProcessedTimeMs = -Infinity;
     this.geomTracker.reset();
     this.pllTracker.reset();
@@ -1087,6 +1095,44 @@ export class ParticleCloudDecoder {
     this.lastOnesRatio = activeCount > 0 ? onesCount / activeCount : 0;
   }
 
+  private handleEllipseLoss(): void {
+    this.invalidEllipseStreak++;
+    // Always clear pilot lock on ellipse loss so re-acquisition never resumes with a stale angle at SNR=0.
+    this.pilotLocked = false;
+    this.rotJumpStreak = 0;
+    this.lockAcquireStreak = 0;
+    this.lowSnrStreak = 0;
+    this.rotDisagreeStreak = 0;
+    this.pllTracker.resetCrossing();
+    if (this.invalidEllipseStreak >= 2) {
+      this.frameHead = 0;
+      this.frameCount = 0;
+      this.rotationPowerEma.fill(0);
+      this.projGridEma.fill(0);
+      this.pilotDcInitialized = false;
+      this.zoneExtInit.fill(0);
+      this.zoneDcFlipCount.fill(0);
+    }
+  }
+
+  /**
+   * Geometry-only ROI sync for GPU polar pipeline: updates Kalman ellipse state
+   * without pushing a 128×128 downscaled CPU frame into the full-res GPU signal ring buffer.
+   */
+  updateGeometryOnly(
+    rgba: Uint8ClampedArray,
+    timeMs: number,
+    size = ROI_SIZE
+  ): OrbEllipse {
+    const rawEllipse = fitOrbEllipse(rgba, size);
+    if (!rawEllipse.valid) {
+      this.handleEllipseLoss();
+      return rawEllipse;
+    }
+    this.invalidEllipseStreak = 0;
+    return this.geomTracker.update(rawEllipse, timeMs);
+  }
+
   async processFrame(
     rgba: Uint8ClampedArray,
     timeMs: number,
@@ -1094,6 +1140,7 @@ export class ParticleCloudDecoder {
   ): Promise<FrameTelemetry> {
     const rawEllipse = fitOrbEllipse(rgba, size);
     if (!rawEllipse.valid) {
+      this.handleEllipseLoss();
       const ellipse = rawEllipse;
       return {
         ellipse,
@@ -1106,6 +1153,8 @@ export class ParticleCloudDecoder {
         pilotRingDiff: this.emptyPilot,
       };
     }
+
+    this.invalidEllipseStreak = 0;
 
     if (timeMs <= this.lastProcessedTimeMs) {
       return {
@@ -1135,6 +1184,7 @@ export class ParticleCloudDecoder {
     ellipse: OrbEllipse
   ): Promise<FrameTelemetry> {
     if (!ellipse.valid) {
+      this.handleEllipseLoss();
       return {
         ellipse,
         rotationDeg: (wrapAngle(this.lockedThetaRad) * 180) / Math.PI,
@@ -1146,6 +1196,8 @@ export class ParticleCloudDecoder {
         pilotRingDiff: this.emptyPilot,
       };
     }
+
+    this.invalidEllipseStreak = 0;
 
     if (timeMs <= this.lastProcessedTimeMs) {
       return {
@@ -1630,7 +1682,7 @@ export class ParticleCloudDecoder {
     let activeTheta = candidateTheta;
     let jumpAccepted = false;
     if (this.pilotLocked && dTheta > JUMP_GUARD_RAD) {
-      if (snr >= 2.50) {
+      if (snr >= 2.05) {
         const tgtDiff = candidateTheta - this.rotJumpTargetRad;
         const dTgt = Math.abs((((tgtDiff + Math.PI) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI) - Math.PI);
         if (this.rotJumpStreak > 0 && dTgt <= JUMP_GUARD_RAD) {
@@ -1643,6 +1695,10 @@ export class ParticleCloudDecoder {
           jumpAccepted = true;
           this.lockedThetaRad = candidateTheta;
           this.rotJumpStreak = 0;
+          this.rotDisagreeStreak = 0;
+          // Zones have rotated onto new physical sectors; clear per-zone DC/envelope history
+          this.zoneExtInit.fill(0);
+          this.zoneDcFlipCount.fill(0);
         } else {
           activeTheta = this.lockedThetaRad;
         }
@@ -1676,14 +1732,60 @@ export class ParticleCloudDecoder {
 
     if (slotFired) {
       if (!this.pilotLocked) {
-        if (snr >= 1.55) {
+        const strongAcq = snr >= 1.95 && this.pilotAmpEma >= 0.0075;
+        const marginalAcq = snr >= 1.65 && this.pilotAmpEma >= 0.007;
+        if (strongAcq) {
           this.lockedThetaRad = candidateTheta;
           this.pilotLocked = true;
+          this.lockAcquireStreak = 0;
           this.rotJumpStreak = 0;
+          this.lowSnrStreak = 0;
+          this.rotDisagreeStreak = 0;
+        } else if (marginalAcq) {
+          this.lockAcquireStreak++;
+          if (this.lockAcquireStreak >= 2) {
+            this.lockedThetaRad = candidateTheta;
+            this.pilotLocked = true;
+            this.lockAcquireStreak = 0;
+            this.rotJumpStreak = 0;
+            this.lowSnrStreak = 0;
+            this.rotDisagreeStreak = 0;
+          }
+        } else {
+          this.lockAcquireStreak = 0;
         }
-      } else if (dTheta <= JUMP_GUARD_RAD || jumpAccepted) {
-        if (snr >= 1.65) {
-          this.lockedThetaRad = activeTheta;
+      } else {
+        if (snr < 1.35 || this.pilotAmpEma < 0.006) {
+          this.lowSnrStreak++;
+          if (this.lowSnrStreak >= 4) {
+            // Self-healing unlock on sustained dead/lost carrier so fast 110ms acquisition re-engages
+            this.pilotLocked = false;
+            this.lowSnrStreak = 0;
+            this.rotJumpStreak = 0;
+            this.rotDisagreeStreak = 0;
+            for (let s = 0; s < PILOT_BINS; s++) this.rotationPowerEma[s] *= 0.25;
+          }
+        } else {
+          this.lowSnrStreak = 0;
+        }
+
+        if (this.pilotLocked) {
+          if (dTheta <= JUMP_GUARD_RAD || jumpAccepted) {
+            this.rotDisagreeStreak = 0;
+            if (snr >= 1.65) {
+              this.lockedThetaRad = activeTheta;
+            }
+          } else if (snr >= 1.65) {
+            this.rotDisagreeStreak++;
+            if (this.rotDisagreeStreak >= 6) {
+              // Escape persistent false-angle lock when candidate consistently disagrees for ~0.6s
+              this.lockedThetaRad = candidateTheta;
+              this.rotDisagreeStreak = 0;
+              this.rotJumpStreak = 0;
+              this.zoneExtInit.fill(0);
+              this.zoneDcFlipCount.fill(0);
+            }
+          }
         }
       }
 

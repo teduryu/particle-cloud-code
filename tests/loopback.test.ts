@@ -234,4 +234,70 @@ describe('Phase 1 Synthetic Optical Channel Loopback', () => {
     expect(polarFramesUsed).toBeGreaterThan(15);
     expect(decodedText).toBe(target);
   });
+
+  it('clears pilotLocked on ellipse loss and rapidly re-locks at a rotated orientation without hanging', async () => {
+    const target = 'RECOVER-AFTER-LOSS';
+    const encoded = await encodeMessage(target, 3, true);
+    const decoder = new ParticleCloudDecoder(DEFAULT_SLOT_DURATION_MS);
+    const rng = mulberry32(20270102);
+
+    const blankWhite = new Uint8ClampedArray(ROI_SIZE * ROI_SIZE * 4);
+    blankWhite.fill(245);
+
+    const frameDt = 1000 / 30;
+    let timeMs = 137;
+
+    // 1. Lock at 72° for 25 frames (~0.83s)
+    let lockedInitially = false;
+    for (let f = 0; f < 25; f++) {
+      timeMs += frameDt;
+      const rgba = synthesizeCameraFrame(
+        encoded,
+        timeMs,
+        { rotationDeg: 72, tiltDeg: 15, tremorPx: 1.5, noiseSigma: 4, theme: 'light' },
+        rng
+      );
+      const tel = await decoder.processFrame(rgba, timeMs);
+      if (tel.pilotLocked) lockedInitially = true;
+    }
+    expect(lockedInitially).toBe(true);
+
+    // 2. Lose ellipse for 3 blank frames (100ms)
+    for (let f = 0; f < 3; f++) {
+      timeMs += frameDt;
+      const tel = await decoder.processFrame(blankWhite, timeMs);
+      expect(tel.ellipse.valid).toBe(false);
+      expect(tel.pilotLocked).toBe(false);
+    }
+
+    // 3. Re-acquire at 0° (72° jump away) — first re-acquired frame must NOT falsely report pilotLocked=true at SNR=0
+    timeMs += frameDt;
+    const firstBack = synthesizeCameraFrame(
+      encoded,
+      timeMs,
+      { rotationDeg: 0, tiltDeg: 12, tremorPx: 1.5, noiseSigma: 4, theme: 'light' },
+      rng
+    );
+    const firstBackTel = await decoder.processFrame(firstBack, timeMs);
+    expect(firstBackTel.ellipse.valid).toBe(true);
+    expect(firstBackTel.pilotLocked).toBe(false);
+
+    // 4. Continue at 0° and verify rapid decode (< 3.5s)
+    let decodedText: string | null = null;
+    for (let f = 0; f < 105; f++) {
+      timeMs += frameDt;
+      const rgba = synthesizeCameraFrame(
+        encoded,
+        timeMs,
+        { rotationDeg: 0, tiltDeg: 12, tremorPx: 1.5, noiseSigma: 4, theme: 'light' },
+        rng
+      );
+      const tel = await decoder.processFrame(rgba, timeMs);
+      if (tel.assembler.complete && tel.assembler.text !== null) {
+        decodedText = tel.assembler.text;
+        break;
+      }
+    }
+    expect(decodedText).toBe(target);
+  });
 });
