@@ -358,7 +358,9 @@ void main() {
   float glint = clamp(acc.b / max(D, 0.001), 0.0, 1.0);
 
   // HDR Beer-Lambert optical coverage & caustic filament richness (exploits unclamped RGBA16F D > 1.0!)
-  float cov = 1.0 - exp(-3.85 * D);
+  // Slightly fuller Light-mode coverage prevents lens PSF from diluting blue grains with white gaps
+  float covRate = uIsDark > 0.5 ? 3.85 : 4.85;
+  float cov = 1.0 - exp(-covRate * D);
   float rich = smoothstep(0.16, 1.25, D);
   float crest = smoothstep(0.85, 2.20, D);
 
@@ -736,13 +738,13 @@ export class ParticleOrbRenderer {
         // Uniform-density interior mist floor (r3^0.40 ensures solid Ring 0 SNR with airy texture)
         r3 = Math.pow(rand(), 0.40) * 0.96;
         const isGlint = rand() < 0.12;
-        baseSize = isGlint ? 1.65 + rand() * 0.50 : 1.00 + rand() * 0.95;
-        baseAlpha = isGlint ? 0.95 : 0.48 + rand() * 0.34;
+        baseSize = isGlint ? 1.70 + rand() * 0.50 : 1.15 + rand() * 0.90;
+        baseAlpha = isGlint ? 0.96 : 0.54 + rand() * 0.34;
       } else if (u < 0.86) {
         // Ring-2 perimeter mist cushion (prevents bald patches on outer 18° sectors & pilots)
         r3 = 0.70 + rand() * 0.26;
-        baseSize = 1.05 + rand() * 0.85;
-        baseAlpha = 0.52 + rand() * 0.32;
+        baseSize = 1.18 + rand() * 0.82;
+        baseAlpha = 0.58 + rand() * 0.32;
       } else {
         // Delicate windblown outer sand halo (0.90..1.16) — preserves powdery rim without inflating ellipse fit
         const t = Math.pow(rand(), 1.75);

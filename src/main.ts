@@ -450,10 +450,20 @@ btnStartScan.addEventListener('click', async () => {
         facingMode: { ideal: 'environment' },
         width: { ideal: 1280 },
         height: { ideal: 720 },
-        frameRate: { ideal: 30 },
+        frameRate: { ideal: 60, min: 24 },
       },
       audio: false,
     });
+    const videoTrack = scanStream.getVideoTracks()[0];
+    if (videoTrack && typeof videoTrack.applyConstraints === 'function') {
+      try {
+        await videoTrack.applyConstraints({
+          advanced: [{ focusMode: 'continuous', exposureMode: 'continuous' } as MediaTrackConstraintSet],
+        });
+      } catch {
+        // Ignore on browsers that do not expose advanced AF/AE constraints
+      }
+    }
     scanVideo.srcObject = scanStream;
     await scanVideo.play();
 

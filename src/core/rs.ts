@@ -2,9 +2,9 @@
  * Generalized Shortened Reed-Solomon codec over GF(2^8) with primitive polynomial 0x11D
  * (x^8 + x^4 + x^3 + x^2 + 1), generator alpha = 2, FCR = 0.
  *
- * v5.0 Profiles:
- * - Short 8-slot profile:     RS(32, 22) — 10 parity bytes, corrects up to 5 byte errors.
- * - Standard 12-slot profile: RS(48, 34) — 14 parity bytes, corrects up to 7 byte errors.
+ * v5.1 Profiles:
+ * - Short 8-slot profile:     RS(32, 18) — 14 parity bytes, corrects up to 7 byte errors (14 erasures).
+ * - Standard 12-slot profile: RS(48, 28) — 20 parity bytes, corrects up to 10 byte errors (20 erasures).
  */
 
 const GF_EXP = new Uint8Array(512);
@@ -82,9 +82,9 @@ export const RS_PROFILE_SHORT: RsProfile = {
   id: 0,
   name: 'short',
   n: 32,
-  k: 22,
-  nsym: 10,
-  maxErrors: 5,
+  k: 18,
+  nsym: 14,
+  maxErrors: 7,
   slots: 8,
 };
 
@@ -92,15 +92,15 @@ export const RS_PROFILE_STANDARD: RsProfile = {
   id: 1,
   name: 'standard',
   n: 48,
-  k: 34,
-  nsym: 14,
-  maxErrors: 7,
+  k: 28,
+  nsym: 20,
+  maxErrors: 10,
   slots: 12,
 };
 
-// Default exported constants correspond to the 8-slot short profile RS(32, 22)
-export const RS_DATA_BYTES = RS_PROFILE_SHORT.k;     // 22
-export const RS_PARITY_BYTES = RS_PROFILE_SHORT.nsym; // 10
+// Default exported constants correspond to the 8-slot short profile RS(32, 18)
+export const RS_DATA_BYTES = RS_PROFILE_SHORT.k;     // 18
+export const RS_PARITY_BYTES = RS_PROFILE_SHORT.nsym; // 14
 export const RS_TOTAL_BYTES = RS_PROFILE_SHORT.n;    // 32
 
 // Preallocated hot-path decoder scratch buffers (supports up to n=64, nsym=24)

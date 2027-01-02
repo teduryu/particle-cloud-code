@@ -14,9 +14,10 @@ export const HEADER_BYTES = 3;
 export const CRC_BYTES = 3;
 export const MAX_BLOCKS = 64;
 
-export const SHORT_PAYLOAD_PER_BLOCK = RS_PROFILE_SHORT.k - HEADER_BYTES - CRC_BYTES; // 16 B
-export const STANDARD_PAYLOAD_PER_BLOCK = RS_PROFILE_STANDARD.k - HEADER_BYTES - CRC_BYTES; // 28 B
-export const MAX_RAW_BYTES = MAX_BLOCKS * STANDARD_PAYLOAD_PER_BLOCK; // 1792 B
+export const SHORT_PAYLOAD_PER_BLOCK = RS_PROFILE_SHORT.k - HEADER_BYTES - CRC_BYTES; // 12 B
+export const STANDARD_PAYLOAD_PER_BLOCK = RS_PROFILE_STANDARD.k - HEADER_BYTES - CRC_BYTES; // 22 B
+export const MAX_RAW_BYTES = MAX_BLOCKS * STANDARD_PAYLOAD_PER_BLOCK; // 1408 B
+
 
 // Default exported constants for backwards compatibility
 export const SLOTS_PER_SUPERFRAME = RS_PROFILE_SHORT.slots; // 8
@@ -68,13 +69,14 @@ export function interleaveSuperframe(codeword: Uint8Array, slots: number): Uint8
     const slot = j % slots;
     const q = Math.floor(j / slots);
     const byteInSlot = (q + slot) & 3;
-    out[slot * BYTES_PER_SLOT + byteInSlot] = codeword[j];
+    const wireIdx = slot * BYTES_PER_SLOT + byteInSlot;
+    out[wireIdx] = codeword[j];
   }
   return out;
 }
 
 /**
- * Exact inverse of interleaveSuperframe.
+ * Exact inverse of interleaveSuperframe (unwhitens and deinterleaves).
  * Since S ∈ {8, 12} is a multiple of 4, (q + slot) mod 4 uniquely inverts to q = (byteInSlot - slot) mod 4.
  */
 export function deinterleaveSuperframe(
@@ -87,7 +89,8 @@ export function deinterleaveSuperframe(
     const base = slot * BYTES_PER_SLOT;
     for (let byteInSlot = 0; byteInSlot < BYTES_PER_SLOT; byteInSlot++) {
       const q = (byteInSlot - slot + pad) & 3;
-      out[q * slots + slot] = interleaved[base + byteInSlot];
+      const wireIdx = base + byteInSlot;
+      out[q * slots + slot] = interleaved[wireIdx];
     }
   }
   return out;

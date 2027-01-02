@@ -592,7 +592,11 @@ export class ParticleCloudDecoder {
   private lastOnesRatio = 0;
   private readonly zoneMaxEma = new Float32Array(TOTAL_ZONES);
   private readonly zoneExtInit = new Uint8Array(TOTAL_ZONES);
+  private readonly zoneDcEma = new Float32Array(TOTAL_ZONES);
+  private readonly zoneDcFlipCount = new Uint8Array(TOTAL_ZONES);
   private readonly dataDiffMag = new Float32Array(DATA_ZONES);
+  private readonly dataPairMid = new Float32Array(DATA_ZONES);
+  private readonly dataCohLlr = new Float32Array(DATA_ZONES);
   private readonly dataValidRatio = new Float32Array(DATA_ZONES);
   private readonly dataGlareScale = new Float32Array(DATA_ZONES);
 
@@ -651,6 +655,8 @@ export class ParticleCloudDecoder {
     this.pilotAmpEma = 0.05;
     this.zoneMaxEma.fill(0);
     this.zoneExtInit.fill(0);
+    this.zoneDcEma.fill(0);
+    this.zoneDcFlipCount.fill(0);
   }
 
   private allocFrameSlot(timeMs: number): BufferedFrame {
@@ -960,7 +966,19 @@ export class ParticleCloudDecoder {
         const prevVal = this.zonePrev[z] / wSum;
         const currVal = this.zoneCurr[z] / wSum;
         const diffMag = Math.abs(currVal - prevVal);
+        const pairMid = 0.5 * (currVal + prevVal);
         this.dataDiffMag[i] = diffMag;
+        this.dataPairMid[i] = pairMid;
+
+        if (!this.zoneExtInit[z]) {
+          this.zoneDcEma[z] = pairMid;
+          this.zoneDcFlipCount[z] = 0;
+        }
+        const dcZ = this.zoneDcEma[z];
+        const ampScale = Math.max(pilotAmp, 0.004);
+        const rawCoh = -((currVal - dcZ) * (prevVal - dcZ)) / ampScale;
+        const cap = 2.5 * ampScale;
+        this.dataCohLlr[i] = Math.max(-cap, Math.min(cap, rawCoh));
 
         // Glare-washout erasure: when a zone's local chroma depth collapses relative to
         // the outer pilots (even under Night Shift where |pilotDcEma|≈0.015), attenuate or
@@ -1046,7 +1064,12 @@ export class ParticleCloudDecoder {
           pilotAmp * 0.35,
           Math.min(pilotAmp * 2.40, rawHalf)
         );
-        const llr = (diffMag - localHalfStep) * validRatio * glareScale;
+        const envLlr = diffMag - localHalfStep;
+        const rawLlr =
+          this.zoneDcFlipCount[z] >= 2
+            ? 0.35 * this.dataCohLlr[i] + 0.65 * envLlr
+            : envLlr;
+        const llr = rawLlr * validRatio * glareScale;
         this.zoneDiffs[z] = llr;
         if (glareScale > 0) {
           activeCount++;
@@ -1558,9 +1581,11 @@ export class ParticleCloudDecoder {
     ellipse.trueCx = this.trueCtrOut[0];
     ellipse.trueCy = this.trueCtrOut[1];
 
+    const rotAlpha = 0.15;
+    const rotKeep = 1.0 - rotAlpha;
     for (let shift = 0; shift < PILOT_BINS; shift++) {
       const d = this.rawDots[shift];
-      this.rotationPowerEma[shift] = 0.85 * this.rotationPowerEma[shift] + 0.15 * (d * d);
+      this.rotationPowerEma[shift] = rotKeep * this.rotationPowerEma[shift] + rotAlpha * (d * d);
     }
 
     let bestShift = 0;
@@ -1610,6 +1635,20 @@ export class ParticleCloudDecoder {
       this.lockedThetaRad = candidateTheta;
       this.pilotLocked = true;
 
+      // Update per-zone DC midpoint ONLY once per slot on genuine polarity flips (cancels +/-A identically)
+      const flipThresh = Math.max(0.004, this.pilotAmpEma) * 0.85;
+      for (let i = 0; i < DATA_ZONES; i++) {
+        if (this.dataValidRatio[i] >= 0.12 && this.dataGlareScale[i] >= 0.25 && this.dataDiffMag[i] > flipThresh) {
+          const z = DATA_ZONE_LIST[i].id;
+          if (this.zoneDcFlipCount[z] === 0) {
+            this.zoneDcEma[z] = this.dataPairMid[i];
+          } else {
+            this.zoneDcEma[z] = 0.65 * this.zoneDcEma[z] + 0.35 * this.dataPairMid[i];
+          }
+          if (this.zoneDcFlipCount[z] < 255) this.zoneDcFlipCount[z]++;
+        }
+      }
+
       const alpha = this.pllStepOut[1];
       const slotRingIdx = (this.softSlotHead + this.softSlotCount) % MAX_SOFT_SLOT_RING;
       if (this.softSlotCount === MAX_SOFT_SLOT_RING) {
@@ -1649,12 +1688,24 @@ export class ParticleCloudDecoder {
           const parityBlocks = st.totalBlocks >= 3 ? Math.floor(st.totalBlocks / 3) : 0;
           const periodCount = st.totalBlocks > 0 ? 1 : unlockedPeriods.length;
 
-          for (let p = 0; p < periodCount; p++) {
-            const period =
+          for (let p = 0; p < periodCount && !combinedOk; p++) {
+            const basePeriod =
               st.totalBlocks > 0
                 ? (st.totalBlocks + parityBlocks) * S
                 : unlockedPeriods[p];
-            if (period >= S && n >= period + S) {
+            for (const slip of [0, -1, 1]) {
+              const period = basePeriod + slip;
+              if (period < S || n < period + S) continue;
+              // For ±1 slip candidates, require positive soft-bit correlation before combining
+              if (slip !== 0) {
+                let dot = 0;
+                for (let s = 0; s < S; s++) {
+                  const curVec = this.softSlotPool[(this.softSlotHead + n - S + s) % MAX_SOFT_SLOT_RING];
+                  const lagVec = this.softSlotPool[(this.softSlotHead + n - S + s - period) % MAX_SOFT_SLOT_RING];
+                  for (let b = 0; b < DATA_ZONES; b++) dot += curVec[b] * lagVec[b];
+                }
+                if (dot <= 0) continue;
+              }
               avgBuf.fill(0);
               for (let s = 0; s < S; s++) {
                 let passes = 0;

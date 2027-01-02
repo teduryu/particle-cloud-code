@@ -31,8 +31,8 @@ describe('v5 Multi-Block Superframe Protocol, Diagonal Interleaving, Chase-6 & 3
     }
   });
 
-  it('round-trips a 16 B short token in 1 single 8-slot RS(32,22) block starting mid-superframe', async () => {
-    const text = 'Hello, iOS v5.0!'; // 16 B exact
+  it('round-trips a 12 B short token in 1 single 8-slot RS(32,18) block starting mid-superframe', async () => {
+    const text = 'Hello, v5.1!'; // 12 B exact
     const encoded = await encodeMessage(text, 1, false);
     expect(encoded.wireVersion).toBe(WIRE_VERSION_V5);
     expect(encoded.profile.name).toBe('short');
@@ -98,7 +98,7 @@ describe('v5 Multi-Block Superframe Protocol, Diagonal Interleaving, Chase-6 & 3
     expect(status.text).toBe(text);
   });
 
-  it('recovers cleanly when up to 5 bytes are corrupted inside an RS(32,22) or 7 bytes inside an RS(48,34) superframe', async () => {
+  it('recovers cleanly when up to 7 bytes are corrupted inside an RS(32,18) or 10 bytes inside an RS(48,28) superframe', async () => {
     const text = 'https://example.com/quick-start';
     const encoded = await encodeMessage(text, 3, false, 'standard');
     expect(encoded.profile.name).toBe('standard');
@@ -108,8 +108,8 @@ describe('v5 Multi-Block Superframe Protocol, Diagonal Interleaving, Chase-6 & 3
     const S = encoded.profile.slots; // 12
     for (let i = 0; i < encoded.slots.length; i++) {
       const slot = encoded.slots[i].slice();
-      // Corrupt 1 byte in 7 distinct slots per 12-slot superframe (7 <= t=7!)
-      if (i % S < 7) {
+      // Corrupt 1 byte in 10 distinct slots per 12-slot superframe (10 <= t=10!)
+      if (i % S < 10) {
         slot[i % 4] ^= 0xa5;
       }
       status = await assembler.pushSlot(slot);
@@ -117,7 +117,7 @@ describe('v5 Multi-Block Superframe Protocol, Diagonal Interleaving, Chase-6 & 3
 
     expect(status.complete).toBe(true);
     expect(status.text).toBe(text);
-    expect(status.lastErrorsCorrected).toBe(7);
+    expect(status.lastErrorsCorrected).toBe(10);
   });
 
   it('Locked-shift Chase-6 soft-decision RS(32,22) recovers 10 simultaneous corrupted bytes', async () => {
@@ -209,7 +209,7 @@ describe('v5 Multi-Block Superframe Protocol, Diagonal Interleaving, Chase-6 & 3
   });
 
   it('recovers lockedShiftPhase automatically after a dropped slot shifts superframe alignment', async () => {
-    const msg = await encodeMessage('https://example.com/shift-recovery-test-payload', 2, false, 'standard');
+    const msg = await encodeMessage('https://example.com/shift-recovery-test!', 2, false, 'standard');
     expect(msg.totalBlocks).toBe(2);
     const assembler = new CarouselAssembler();
 
@@ -227,12 +227,12 @@ describe('v5 Multi-Block Superframe Protocol, Diagonal Interleaving, Chase-6 & 3
       st = await assembler.pushSlot(msg.superframes[1].slice(i * 4, (i + 1) * 4));
     }
     expect(st.complete).toBe(true);
-    expect(st.text).toBe('https://example.com/shift-recovery-test-payload');
+    expect(st.text).toBe('https://example.com/shift-recovery-test!');
   });
 
   it('supports maximum totalBlocks = 64 header boundary and partial trailing parity groups', async () => {
-    // 64 * 28 = 1,792 bytes exact -> totalBlocks === 64 (standard profile, no compression)
-    const maxText = 'A'.repeat(64 * 28);
+    // 64 * 22 = 1,408 bytes exact -> totalBlocks === 64 (standard profile, no compression)
+    const maxText = 'A'.repeat(64 * 22);
     const encoded = await encodeMessage(maxText, 3, false, 'standard', false);
     expect(encoded.totalBlocks).toBe(64);
     expect(encoded.superframes.length).toBe(64);
