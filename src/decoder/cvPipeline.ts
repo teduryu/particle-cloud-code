@@ -52,6 +52,10 @@ export interface OrbEllipse {
   inkStrength: number;
   /** Estimated background luminance (0..255) for downstream soft-glare rejection. */
   bgLum?: number;
+  /** Estimated perimeter background RGB (0..255) for blue-ink / background-gap separation. */
+  bgR?: number;
+  bgG?: number;
+  bgB?: number;
   /** Signed projective boost k along minor axis (0 = affine). */
   projK?: number;
   /** Projectively corrected canonical orb origin (u=0, v=0) in ROI pixels. */
@@ -354,6 +358,9 @@ export function fitOrbEllipse(rgba: Uint8ClampedArray, size = ROI_SIZE): OrbElli
       tiltWarning: false,
       inkStrength: 0,
       bgLum,
+      bgR,
+      bgG,
+      bgB,
     };
   }
 
@@ -446,6 +453,9 @@ export function fitOrbEllipse(rgba: Uint8ClampedArray, size = ROI_SIZE): OrbElli
     tiltWarning: aspectRatio < 0.78,
     inkStrength: sumW / ((size * size) / 4),
     bgLum,
+    bgR,
+    bgG,
+    bgB,
   };
 }
 
@@ -690,6 +700,9 @@ export class ParticleCloudDecoder {
     const binScale = PILOT_BINS / (2 * Math.PI);
 
     const bgLum = e.bgLum ?? 220;
+    const bgR = e.bgR ?? bgLum;
+    const bgG = e.bgG ?? bgLum;
+    const bgB = e.bgB ?? bgLum;
     const isDarkBg = bgLum < 85;
 
     for (let py = y0; py <= y1; py++) {
@@ -740,6 +753,9 @@ export class ParticleCloudDecoder {
         if (!isDarkBg && lum > Math.max(226, bgLum * 0.93) && chroma < 16) continue;
         if (isDarkBg && lum < 9) continue;
 
+        // Reject unmodulated powdery background gaps so sparse outer-ring bins never lock onto white/gray bg
+        if (evalPixelInkWeight(rC, gC, bC, bgR, bgG, bgB, bgLum, isDarkBg) <= 0) continue;
+
         // Pure Bayer R+2G opponent-chroma axis (99.8-100% carrier energy, immune to Night Shift B-loss)
         const denom = Math.max(48, rC + gC + bC);
         const chromaSig = (rC - gC) / denom;
@@ -761,7 +777,8 @@ export class ParticleCloudDecoder {
         const totalN = this.binTotalCounts[flatBin];
         const validRatio = totalN > 0 ? validN / totalN : 0;
 
-        if (validN === 0 || validRatio < 0.30) {
+        // Allow sparse powdery Ring-2 bins (>=2 pure-ink pixels or >=12% ink) while dropping glare holes
+        if (validN === 0 || (validN < 2 && validRatio < 0.12)) {
           sigOut[bin] = 0;
           wOut[bin] = 0;
         } else {
@@ -805,7 +822,8 @@ export class ParticleCloudDecoder {
         }
 
         const validRatio = validN / rowsPerRing;
-        if (validN === 0 || validRatio < 0.30) {
+        // Preserve sparse Ring-2 bins even if only 1 of 4 polar rows contains pure blue ink
+        if (validN === 0) {
           sigOut[bin] = 0;
           wOut[bin] = 0;
         } else {
@@ -910,17 +928,17 @@ export class ParticleCloudDecoder {
       const rawAmp = ampSum / validPilots;
       if (!this.pilotDcInitialized) {
         this.pilotDcEma = rawDc;
-        this.pilotAmpEma = Math.max(0.015, rawAmp);
+        this.pilotAmpEma = Math.max(0.006, rawAmp);
         this.pilotDcInitialized = true;
       } else {
         this.pilotDcEma = 0.70 * this.pilotDcEma + 0.30 * rawDc;
-        if (rawAmp > 0.008) {
+        if (rawAmp > 0.003) {
           this.pilotAmpEma = 0.80 * this.pilotAmpEma + 0.20 * rawAmp;
         }
       }
     }
 
-    const pilotAmp = Math.max(0.012, this.pilotAmpEma);
+    const pilotAmp = Math.max(0.004, this.pilotAmpEma);
 
     // 2. 100% DC-free DBPSK differential soft-decision LLR for all 32 data zones:
     //    |currVal - prevVal| cancels local DC identically (zero radial density gradient,
@@ -957,8 +975,8 @@ export class ParticleCloudDecoder {
         }
         this.dataGlareScale[i] = glareScale;
 
-        // Bounded, non-ratcheting envelope tracker (tracks true per-zone 2*A_z without 4s spike lock)
-        const clampedObs = Math.max(0.85 * pilotAmp, Math.min(2.30 * pilotAmp, diffMag));
+        // Bounded, non-ratcheting envelope tracker (allows denser inner rings up to 4*pilotAmp without false 0->1 flips)
+        const clampedObs = Math.max(0.80 * pilotAmp, Math.min(4.00 * pilotAmp, diffMag));
         if (!this.zoneExtInit[z]) {
           this.zoneMaxEma[z] = 2 * pilotAmp;
           this.zoneExtInit[z] = 1;
@@ -1025,8 +1043,8 @@ export class ParticleCloudDecoder {
         const emaHalf = 0.5 * this.zoneMaxEma[z];
         const rawHalf = useOtsu ? 0.30 * otsuMid + 0.70 * emaHalf : emaHalf;
         const localHalfStep = Math.max(
-          pilotAmp * 0.38,
-          Math.min(pilotAmp * 1.20, rawHalf)
+          pilotAmp * 0.35,
+          Math.min(pilotAmp * 2.40, rawHalf)
         );
         const llr = (diffMag - localHalfStep) * validRatio * glareScale;
         this.zoneDiffs[z] = llr;

@@ -204,10 +204,10 @@ function drawDebugHud(
     ctx.textBaseline = 'bottom';
     const padX = 6;
     const textW = ctx.measureText(diagText).width;
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.58)';
-    ctx.fillRect(w * 0.5 - textW * 0.5 - padX, h - 18, textW + padX * 2, 15);
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.62)';
+    ctx.fillRect(w * 0.5 - textW * 0.5 - padX, h - 38, textW + padX * 2, 15);
     ctx.fillStyle = '#f5f7ff';
-    ctx.fillText(diagText, w * 0.5, h - 5);
+    ctx.fillText(diagText, w * 0.5, h - 25);
   }
   ctx.restore();
 }

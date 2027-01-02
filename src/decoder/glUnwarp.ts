@@ -51,6 +51,7 @@ uniform float uProjK;
 // Dark-mode flag (0 or 1) & normalized background luminance for soft-glare parity with CPU path
 uniform float uIsDarkBg;
 uniform float uBgLum;
+uniform vec3 uBgRgb;
 out vec4 fragColor;
 
 const float TWO_PI = 6.28318530718;
@@ -75,10 +76,11 @@ void main() {
   float s1k2 = sqrt(max(1e-6, 1.0 - k * k));
   float softGlareLum = max(0.886, uBgLum * 0.93);
 
-  // 3x3 polar area-averaging (9 taps/texel = 36 taps/angular bin) eliminates 1080p granular
-  // particle aliasing on real camera video while rejecting glare/white-gap pixels per tap.
+  // 3x3 polar ink-weighted averaging (9 taps/texel = 36 taps/angular bin): rejects unmodulated
+  // white/gray background gaps & glare per tap so sparse Ring-2 sectors retain full chroma SNR.
   float sigSum = 0.0;
   float lumSum = 0.0;
+  float wSum = 0.0;
   float validCount = 0.0;
 
   for (int dr = -1; dr <= 1; dr++) {
@@ -115,20 +117,35 @@ void main() {
       bool crushedDark = (uIsDarkBg > 0.5) && (lum < 0.035);
       if (clippedGlare || crushedDark) continue;
 
+      // Background-relative blue-ink weight (matches CPU evalPixelInkWeight, AWB/Night-Shift invariant)
+      float inkW = 0.0;
+      if (uIsDarkBg < 0.5) {
+        vec3 d = uBgRgb - rgb;
+        float rawW = max(d.r - d.b, 0.75 * d.r + 0.25 * d.g - d.b) - 0.035;
+        inkW = clamp(rawW, 0.0, 0.25);
+      } else {
+        vec3 d = rgb - uBgRgb;
+        float rawW = max(d.b - 0.55 * d.r, 0.65 * d.b + 0.35 * d.g - 0.55 * d.r) - 0.035;
+        inkW = clamp(rawW, 0.0, 0.25);
+      }
+      if (inkW <= 0.015) continue;
+
       float denom = max(0.188, rgb.r + rgb.g + rgb.b);
-      sigSum += clamp((rgb.r - rgb.g) / denom, -1.0, 1.0);
-      lumSum += lum;
+      float tapSig = clamp((rgb.r - rgb.g) / denom, -1.0, 1.0);
+      sigSum += tapSig * inkW;
+      lumSum += lum * inkW;
+      wSum += inkW;
       validCount += 1.0;
     }
   }
 
-  if (validCount < 2.5) {
+  if (validCount < 1.0 || wSum <= 1e-5) {
     fragColor = vec4(0.5, 0.0, 0.0, 0.0);
     return;
   }
 
-  float sig = clamp(sigSum / validCount, -1.0, 1.0);
-  float lum = clamp(lumSum / validCount, 0.0, 1.0);
+  float sig = clamp(sigSum / wSum, -1.0, 1.0);
+  float lum = clamp(lumSum / wSum, 0.0, 1.0);
 
   // Pack sig in [-1, +1] as 16-bit fixed-point across R (high byte) and G (low byte)
   float norm16 = floor(clamp(sig * 0.5 + 0.5, 0.0, 1.0) * 65535.0 + 0.5);
@@ -205,6 +222,7 @@ export class GpuPolarUnwarper {
     uProjK: WebGLUniformLocation | null;
     uIsDarkBg: WebGLUniformLocation | null;
     uBgLum: WebGLUniformLocation | null;
+    uBgRgb: WebGLUniformLocation | null;
   };
 
   private readonly onContextLostBound: (ev: Event) => void;
@@ -256,6 +274,7 @@ export class GpuPolarUnwarper {
       uProjK: gl.getUniformLocation(this.program, 'uProjK'),
       uIsDarkBg: gl.getUniformLocation(this.program, 'uIsDarkBg'),
       uBgLum: gl.getUniformLocation(this.program, 'uBgLum'),
+      uBgRgb: gl.getUniformLocation(this.program, 'uBgRgb'),
     };
 
     const quadVao = gl.createVertexArray();
@@ -370,6 +389,9 @@ export class GpuPolarUnwarper {
 
     const invRoi = 1 / Math.max(1, roiSize);
     const bgLum = (ellipse.bgLum ?? 220) / 255;
+    const bgR = (ellipse.bgR ?? (ellipse.bgLum ?? 220)) / 255;
+    const bgG = (ellipse.bgG ?? (ellipse.bgLum ?? 220)) / 255;
+    const bgB = (ellipse.bgB ?? (ellipse.bgLum ?? 220)) / 255;
     const isDarkBg = bgLum < 0.33 ? 1.0 : 0.0;
 
     // 3. Render 72×12 polar unwarp into texture-backed FBO
@@ -392,6 +414,7 @@ export class GpuPolarUnwarper {
     gl.uniform1f(this.uniforms.uProjK, Number.isFinite(ellipse.projK) ? ellipse.projK! : 0);
     gl.uniform1f(this.uniforms.uIsDarkBg, isDarkBg);
     gl.uniform1f(this.uniforms.uBgLum, bgLum);
+    gl.uniform3f(this.uniforms.uBgRgb, bgR, bgG, bgB);
 
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 

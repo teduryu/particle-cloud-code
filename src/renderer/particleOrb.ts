@@ -134,7 +134,7 @@ float sampleModField(vec2 uv) {
   float m = mix(mix(m0, m1, b01), m2, b12);
 
   float coreFade = smoothstep(0.02, 0.08, r);
-  float outerFade = 1.0 - smoothstep(0.92, 1.02, r);
+  float outerFade = 1.0 - smoothstep(0.95, 1.03, r);
   return m * coreFade * outerFade;
 }
 
@@ -732,18 +732,23 @@ export class ParticleOrbRenderer {
       let baseAlpha: number;
       let baseSize: number;
 
-      if (u < 0.76) {
+      if (u < 0.74) {
         // Uniform-density interior mist floor (r3^0.40 ensures solid Ring 0 SNR with airy texture)
         r3 = Math.pow(rand(), 0.40) * 0.96;
         const isGlint = rand() < 0.12;
         baseSize = isGlint ? 1.65 + rand() * 0.50 : 1.00 + rand() * 0.95;
         baseAlpha = isGlint ? 0.95 : 0.48 + rand() * 0.34;
+      } else if (u < 0.86) {
+        // Ring-2 perimeter mist cushion (prevents bald patches on outer 18° sectors & pilots)
+        r3 = 0.70 + rand() * 0.26;
+        baseSize = 1.05 + rand() * 0.85;
+        baseAlpha = 0.52 + rand() * 0.32;
       } else {
-        // Delicate windblown outer sand halo (0.88..1.32) with soft quadratic scatter
-        const t = Math.pow(rand(), 1.65);
-        r3 = 0.88 + t * 0.44;
-        baseSize = 0.75 + rand() * 0.80;
-        baseAlpha = (1.0 - t * 0.88) * (0.18 + rand() * 0.34);
+        // Delicate windblown outer sand halo (0.90..1.16) — preserves powdery rim without inflating ellipse fit
+        const t = Math.pow(rand(), 1.75);
+        r3 = 0.90 + t * 0.26;
+        baseSize = 0.75 + rand() * 0.75;
+        baseAlpha = (1.0 - t * 0.88) * (0.16 + rand() * 0.30);
       }
 
       aHomePos[pIdx * 3 + 0] = r3 * sinPhi * Math.cos(theta);

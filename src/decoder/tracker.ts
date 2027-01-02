@@ -62,6 +62,9 @@ export class GeometryKalmanTracker {
     tiltWarning: false,
     inkStrength: 0,
     bgLum: 220,
+    bgR: 220,
+    bgG: 220,
+    bgB: 220,
     projK: 0,
     trueCx: 64,
     trueCy: 64,
@@ -100,6 +103,9 @@ export class GeometryKalmanTracker {
     out.tiltWarning = aspectRatio < 0.72;
     out.inkStrength = meas.inkStrength;
     out.bgLum = meas.bgLum;
+    out.bgR = meas.bgR;
+    out.bgG = meas.bgG;
+    out.bgB = meas.bgB;
     out.projK = this.projK;
     out.trueCx = meas.trueCx;
     out.trueCy = meas.trueCy;
