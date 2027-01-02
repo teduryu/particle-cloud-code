@@ -19,6 +19,13 @@ export interface TelemetrySample {
   totalBlocks: number;
   rsErrors: number;
   usedGpuPolar: boolean;
+  captureMs?: number;
+  workerMs?: number;
+  slotDecodeMs?: number;
+  geomSyncMs?: number;
+  gpuRoiUsed?: boolean;
+  softSlotCount?: number;
+  tiltWarnStreak?: number;
 }
 
 export function drawDebugHud(

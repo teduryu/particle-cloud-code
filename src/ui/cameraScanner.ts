@@ -31,6 +31,11 @@ export interface ScannerFrameMeta {
   captureSource: 'rVFC' | 'rAF';
   totalFrames: number;
   totalSlots: number;
+  captureMs?: number;
+  workerMs?: number;
+  geomSyncMs?: number;
+  gpuRoiUsed?: boolean;
+  isGeomSyncTick?: boolean;
 }
 
 export interface CameraScannerCallbacks {
@@ -61,6 +66,11 @@ export class CameraScannerController {
   private active = false;
   private completed = false;
   private lastDispatchUsedGpuPolar = false;
+  private lastDispatchGpuRoiUsed = false;
+  private lastDispatchIsGeomSync = false;
+  private lastCaptureMs = 0;
+  private lastWorkerMs: number | undefined = undefined;
+  private lastGeomSyncMs: number | undefined = undefined;
   private lastCaptureSource: 'rVFC' | 'rAF' = 'rAF';
   private lastFrameTimeMs = 0;
   private lastFrameIntervalMs = 0;
@@ -144,11 +154,15 @@ export class CameraScannerController {
       this.busy = false;
       this.completed = false;
       worker.postMessage({ type: 'init', slotDurationMs: this.slotDurationMs });
-      worker.onmessage = (ev: MessageEvent<{ type: string; telemetry: FrameTelemetry }>) => {
+      worker.onmessage = (
+        ev: MessageEvent<{ type: string; telemetry: FrameTelemetry; workerMs?: number; geomSyncMs?: number }>
+      ) => {
         if (worker !== this.worker) return;
         this.busy = false;
         if (ev.data.type === 'telemetry') {
           const tel = ev.data.telemetry;
+          this.lastWorkerMs = ev.data.workerMs;
+          this.lastGeomSyncMs = ev.data.geomSyncMs;
           this.lastPilotLocked = tel.pilotLocked;
           if (tel.ellipse.valid) {
             this.lastValidEllipse = tel.ellipse;
@@ -259,6 +273,11 @@ export class CameraScannerController {
     this.lastFrameTimeMs = 0;
     this.lastFrameIntervalMs = 0;
     this.lastDispatchUsedGpuPolar = false;
+    this.lastDispatchGpuRoiUsed = false;
+    this.lastDispatchIsGeomSync = false;
+    this.lastCaptureMs = 0;
+    this.lastWorkerMs = undefined;
+    this.lastGeomSyncMs = undefined;
   }
 
   private handleTelemetry(tel: FrameTelemetry): void {
@@ -292,6 +311,11 @@ export class CameraScannerController {
       captureSource: this.lastCaptureSource,
       totalFrames: this.totalFrames,
       totalSlots: this.totalSlots,
+      captureMs: this.lastCaptureMs,
+      workerMs: this.lastWorkerMs,
+      geomSyncMs: this.lastGeomSyncMs,
+      gpuRoiUsed: this.lastDispatchGpuRoiUsed,
+      isGeomSyncTick: this.lastDispatchIsGeomSync,
     });
   }
 
@@ -350,6 +374,7 @@ export class CameraScannerController {
       this.polarFrameCounter++;
 
       if (hasGpuAndEllipse) {
+        const tCap0 = performance.now();
         const polar = this.gpuUnwarper!.capturePolarFrame(
           this.video,
           frameTimeMs,
@@ -359,14 +384,17 @@ export class CameraScannerController {
         );
         if (polar) {
           this.lastDispatchUsedGpuPolar = true;
+          this.lastDispatchIsGeomSync = isGeomSyncTick;
           this.busy = true;
           if (isGeomSyncTick) {
             // Geometry-only 128×128 ROI sync paired with full-res GPU polar frame:
             // reuses the already-uploaded WebGL2 videoTex (zero Canvas2D drawImage/getImageData stall).
             let roiBuffer: ArrayBuffer;
             if (polar.roiRgba) {
+              this.lastDispatchGpuRoiUsed = true;
               roiBuffer = polar.roiRgba.buffer as ArrayBuffer;
             } else {
+              this.lastDispatchGpuRoiUsed = false;
               const vw = this.video.videoWidth;
               const vh = this.video.videoHeight;
               const side = Math.min(vw, vh);
@@ -375,6 +403,7 @@ export class CameraScannerController {
               this.roiCtx.drawImage(this.video, sx, sy, side, side, 0, 0, ROI_SIZE, ROI_SIZE);
               roiBuffer = this.roiCtx.getImageData(0, 0, ROI_SIZE, ROI_SIZE).data.buffer as ArrayBuffer;
             }
+            this.lastCaptureMs = performance.now() - tCap0;
             this.worker.postMessage(
               {
                 type: 'syncPolarFrame',
@@ -387,6 +416,8 @@ export class CameraScannerController {
               [roiBuffer, polar.polarRgba.buffer]
             );
           } else {
+            this.lastDispatchGpuRoiUsed = false;
+            this.lastCaptureMs = performance.now() - tCap0;
             this.worker.postMessage(
               {
                 type: 'polarFrame',
@@ -399,8 +430,11 @@ export class CameraScannerController {
           }
         }
       } else {
+        const tCap0 = performance.now();
         this.gpuUnwarper?.resetPbo();
         this.lastDispatchUsedGpuPolar = false;
+        this.lastDispatchGpuRoiUsed = false;
+        this.lastDispatchIsGeomSync = false;
 
         const vw = this.video.videoWidth;
         const vh = this.video.videoHeight;
@@ -410,6 +444,7 @@ export class CameraScannerController {
 
         this.roiCtx.drawImage(this.video, sx, sy, side, side, 0, 0, ROI_SIZE, ROI_SIZE);
         const imgData = this.roiCtx.getImageData(0, 0, ROI_SIZE, ROI_SIZE);
+        this.lastCaptureMs = performance.now() - tCap0;
         this.busy = true;
         this.worker.postMessage(
           { type: 'frame', buffer: imgData.data.buffer, timeMs: frameTimeMs, size: ROI_SIZE },

@@ -75,7 +75,7 @@ void main() {
   float s = sin(uPhi);
   float k = clamp(uProjK, -0.5, 0.5);
   float s1k2 = sqrt(max(1e-6, 1.0 - k * k));
-  float softGlareLum = max(0.886, uBgLum * 0.93);
+  float softGlareLum = max(0.91, uBgLum * 0.95);
 
   // 3x3 polar ink-weighted averaging (9 taps/texel = 36 taps/angular bin): rejects unmodulated
   // white/gray background gaps & glare per tap so sparse Ring-2 sectors retain full chroma SNR.
@@ -112,9 +112,9 @@ void main() {
       float chroma = maxC - minC;
 
       bool clippedGlare =
-        (lum > 0.95 && chroma < 0.05) ||
-        (minC > 0.94) ||
-        (uIsDarkBg < 0.5 && lum > softGlareLum && chroma < 0.063);
+        (lum > 0.95 && chroma < 0.04) ||
+        (minC > 0.95) ||
+        (uIsDarkBg < 0.5 && lum > softGlareLum && chroma < 0.047);
       bool crushedDark = (uIsDarkBg > 0.5) && (lum < 0.035);
       if (clippedGlare || crushedDark) continue;
 
@@ -129,7 +129,7 @@ void main() {
         float rawW = max(d.b - 0.55 * d.r, 0.65 * d.b + 0.35 * d.g - 0.55 * d.r) - 0.035;
         inkW = clamp(rawW, 0.0, 0.25);
       }
-      if (inkW <= 0.015) continue;
+      if (inkW <= 0.008) continue;
 
       // B-free exposure-invariant opponent chroma (2.20x-2.93x higher carrier amplitude, 100% Night-Shift B-loss immune)
       float denom = max(0.28, rgb.r + rgb.g + 0.35 * rgb.b);

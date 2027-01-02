@@ -166,10 +166,9 @@ export function rsDecode(received: Uint8Array, nsym = RS_PARITY_BYTES): RsDecode
   // 1. Compute syndromes S_j = sum_{i=0}^{n-1} r[i] * (alpha^j)^(n-1-i)
   let hasError = false;
   for (let j = 0; j < nsym; j++) {
-    const root = GF_EXP[j];
     let acc = 0;
     for (let i = 0; i < n; i++) {
-      acc = gfMul(acc, root) ^ received[i];
+      acc = (acc === 0 ? 0 : GF_EXP[GF_LOG[acc] + j]) ^ received[i];
     }
     scratchSyndromes[j] = acc;
     if (acc !== 0) hasError = true;
@@ -221,7 +220,7 @@ export function rsDecode(received: Uint8Array, nsym = RS_PARITY_BYTES): RsDecode
   // 3. Chien search: find positions p in [0, n-1] where Lambda(alpha^-p) == 0
   let errCount = 0;
   for (let p = 0; p < n; p++) {
-    const xInv = GF_EXP[(255 - p) % 255];
+    const xInv = p === 0 ? 1 : GF_EXP[255 - p];
     let sum = scratchC[0];
     let xPow = xInv;
     for (let i = 1; i <= L; i++) {
@@ -254,7 +253,7 @@ export function rsDecode(received: Uint8Array, nsym = RS_PARITY_BYTES): RsDecode
   for (let e = 0; e < errCount; e++) {
     const p = scratchErrPos[e];
     const Xk = GF_EXP[p];
-    const xInv = GF_EXP[(255 - p) % 255];
+    const xInv = p === 0 ? 1 : GF_EXP[255 - p];
 
     let num = 0;
     let xPow = 1;
@@ -279,10 +278,9 @@ export function rsDecode(received: Uint8Array, nsym = RS_PARITY_BYTES): RsDecode
 
   // 6. Post-verification: all syndromes must now be zero
   for (let j = 0; j < nsym; j++) {
-    const root = GF_EXP[j];
     let acc = 0;
     for (let i = 0; i < n; i++) {
-      acc = gfMul(acc, root) ^ scratchCorrected[i];
+      acc = (acc === 0 ? 0 : GF_EXP[GF_LOG[acc] + j]) ^ scratchCorrected[i];
     }
     if (acc !== 0) return null;
   }
@@ -317,10 +315,9 @@ export function rsDecodeWithErasures(
   // 1. Compute syndromes S_j = sum_{i=0}^{n-1} r[i] * (alpha^j)^(n-1-i)
   let hasError = false;
   for (let j = 0; j < nsym; j++) {
-    const root = GF_EXP[j];
     let acc = 0;
     for (let i = 0; i < n; i++) {
-      acc = gfMul(acc, root) ^ received[i];
+      acc = (acc === 0 ? 0 : GF_EXP[GF_LOG[acc] + j]) ^ received[i];
     }
     scratchSyndromes[j] = acc;
     if (acc !== 0) hasError = true;
@@ -408,7 +405,7 @@ export function rsDecodeWithErasures(
     for (let p = 0; p < n; p++) {
       const byteIdx = n - 1 - p;
       if (scratchIsErasure[byteIdx]) continue;
-      const xInv = GF_EXP[(255 - p) % 255];
+      const xInv = p === 0 ? 1 : GF_EXP[255 - p];
       let sum = scratchC[0];
       let xPow = xInv;
       for (let i = 1; i <= L; i++) {
@@ -453,7 +450,7 @@ export function rsDecodeWithErasures(
   for (let idx = 0; idx < totalDeg; idx++) {
     const p = scratchAllPos[idx];
     const Xk = GF_EXP[p];
-    const xInv = GF_EXP[(255 - p) % 255];
+    const xInv = p === 0 ? 1 : GF_EXP[255 - p];
 
     let num = 0;
     let xPow = 1;
@@ -480,10 +477,9 @@ export function rsDecodeWithErasures(
 
   // 9. Post-verification: all syndromes must now be zero
   for (let j = 0; j < nsym; j++) {
-    const root = GF_EXP[j];
     let acc = 0;
     for (let i = 0; i < n; i++) {
-      acc = gfMul(acc, root) ^ scratchCorrected[i];
+      acc = (acc === 0 ? 0 : GF_EXP[GF_LOG[acc] + j]) ^ scratchCorrected[i];
     }
     if (acc !== 0) return null;
   }

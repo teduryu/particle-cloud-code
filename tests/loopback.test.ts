@@ -476,4 +476,67 @@ describe('Phase 1 Synthetic Optical Channel Loopback', () => {
     }
     expect(exited).toBe(true);
   });
+
+  it('populates Phase 4 additive telemetry (slotDecodeMs, biasScale, softSlotCount, invalidEllipseCount) and resets cleanly', async () => {
+    const encoded = await encodeMessage('PHASE4-TELEMETRY-TEST');
+    const decoder = new ParticleCloudDecoder();
+    const rng = mulberry32(9001);
+    const frameDt = 1000 / 30;
+    let timeMs = 100;
+
+    // 1. Feed 2 blank frames -> invalidEllipseCount increments to 2
+    const blank = new Uint8ClampedArray(128 * 128 * 4).fill(255);
+    const telInv1 = await decoder.processFrame(blank, timeMs);
+    expect(telInv1.ellipse.valid).toBe(false);
+    expect(telInv1.invalidEllipseCount).toBe(1);
+    timeMs += frameDt;
+    const telInv2 = await decoder.processFrame(blank, timeMs);
+    expect(telInv2.invalidEllipseCount).toBe(2);
+
+    // 2. Feed valid frames until at least one locked slot fires
+    let sawSlotTiming = false;
+    let maxSoftSlots = 0;
+    let sawBiasScale = false;
+    for (let f = 0; f < 45; f++) {
+      timeMs += frameDt;
+      const rgba = synthesizeCameraFrame(
+        encoded,
+        timeMs,
+        { rotationDeg: 24, tiltDeg: 10, tremorPx: 1.0, noiseSigma: 3, theme: 'light' },
+        rng
+      );
+      const tel = await decoder.processFrame(rgba, timeMs);
+      expect(tel.invalidEllipseCount).toBe(2);
+      if (tel.slotFired) {
+        expect(typeof tel.slotDecodeMs).toBe('number');
+        expect(tel.slotDecodeMs!).toBeGreaterThanOrEqual(0);
+        sawSlotTiming = true;
+      } else {
+        expect(tel.slotDecodeMs).toBeUndefined();
+      }
+      if (tel.softSlotCount !== undefined && tel.softSlotCount > maxSoftSlots) {
+        maxSoftSlots = tel.softSlotCount;
+      }
+      if (tel.ringStats && tel.ringStats.length === 3) {
+        for (const r of tel.ringStats) {
+          expect(r.biasScale).toBeGreaterThanOrEqual(0.75);
+          expect(r.biasScale).toBeLessThanOrEqual(1.25);
+        }
+        sawBiasScale = true;
+      }
+      expect(typeof tel.tiltWarnStreak).toBe('number');
+      expect(typeof tel.projKConfidence).toBe('number');
+    }
+
+    expect(sawSlotTiming).toBe(true);
+    expect(sawBiasScale).toBe(true);
+    expect(maxSoftSlots).toBeGreaterThan(0);
+
+    // 3. Reset clears invalidEllipseCount and softSlotCount
+    decoder.reset();
+    timeMs += frameDt;
+    const telAfterReset = await decoder.processFrame(blank, timeMs);
+    expect(telAfterReset.invalidEllipseCount).toBe(1);
+    expect(telAfterReset.softSlotCount).toBe(0);
+  });
 });

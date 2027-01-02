@@ -703,7 +703,8 @@ export class CarouselAssembler {
       testedLockedShift = lockedShift;
       for (let i = 0; i < S; i++) {
         const srcOff = ((lockedShift + i) % S) * DATA_ZONES;
-        aligned.set(softWindow.subarray(srcOff, srcOff + DATA_ZONES), i * DATA_ZONES);
+        const dstOff = i * DATA_ZONES;
+        for (let b = 0; b < DATA_ZONES; b++) aligned[dstOff + b] = softWindow[srcOff + b];
       }
       const decoded = decodeSuperframeSoft(aligned, profile, pilotLocked ? 7 : 4, pilotLocked);
       if (decoded) {
@@ -718,7 +719,8 @@ export class CarouselAssembler {
           const shift = (lockedShift + delta + S) % S;
           for (let i = 0; i < S; i++) {
             const srcOff = ((shift + i) % S) * DATA_ZONES;
-            aligned.set(softWindow.subarray(srcOff, srcOff + DATA_ZONES), i * DATA_ZONES);
+            const dstOff = i * DATA_ZONES;
+            for (let b = 0; b < DATA_ZONES; b++) aligned[dstOff + b] = softWindow[srcOff + b];
           }
           const adjDecoded = decodeSuperframeSoft(aligned, profile, 4, false);
           if (adjDecoded) {
@@ -736,7 +738,8 @@ export class CarouselAssembler {
       if (shift === testedLockedShift) continue;
       for (let i = 0; i < S; i++) {
         const srcOff = ((shift + i) % S) * DATA_ZONES;
-        aligned.set(softWindow.subarray(srcOff, srcOff + DATA_ZONES), i * DATA_ZONES);
+        const dstOff = i * DATA_ZONES;
+        for (let b = 0; b < DATA_ZONES; b++) aligned[dstOff + b] = softWindow[srcOff + b];
       }
       const decoded = decodeSuperframeSoft(aligned, profile, 4, pilotLocked);
       if (decoded) {

@@ -333,6 +333,11 @@ function buildDiagnosticSnapshot() {
   const lockedSamples = telemetryHistory.filter((s) => s.locked);
   const lockedRots = lockedSamples.map((s) => s.rotDeg);
   const avg = (arr: number[]) => (arr.length > 0 ? arr.reduce((a, b) => a + b, 0) / arr.length : 0);
+  const isFiniteNum = (v: number | undefined): v is number => typeof v === 'number' && Number.isFinite(v);
+  const capTimes = telemetryHistory.map((s) => s.captureMs).filter(isFiniteNum);
+  const wrkTimes = telemetryHistory.map((s) => s.workerMs).filter(isFiniteNum);
+  const slTimes = telemetryHistory.map((s) => s.slotDecodeMs).filter(isFiniteNum);
+  const gsTimes = telemetryHistory.map((s) => s.geomSyncMs).filter(isFiniteNum);
 
   return {
     schemaVersion: 'pcc-dev-diag-v1',
@@ -363,17 +368,32 @@ function buildDiagnosticSnapshot() {
         circularStdDevDeg(lockedRots) !== null ? Number(circularStdDevDeg(lockedRots)!.toFixed(2)) : null,
       timeToFirstLockMs: firstLockMs !== null ? Math.round(firstLockMs) : null,
       timeToDecodeMs: decodeCompleteMs !== null ? Math.round(decodeCompleteMs) : null,
+      invalidEllipseCount: lastTelemetry?.invalidEllipseCount ?? 0,
+      timingMs: {
+        captureAvg: capTimes.length ? Number(avg(capTimes).toFixed(2)) : null,
+        captureMax: capTimes.length ? Number(Math.max(...capTimes).toFixed(2)) : null,
+        workerAvg: wrkTimes.length ? Number(avg(wrkTimes).toFixed(2)) : null,
+        workerMax: wrkTimes.length ? Number(Math.max(...wrkTimes).toFixed(2)) : null,
+        slotDecodeAvg: slTimes.length ? Number(avg(slTimes).toFixed(2)) : null,
+        slotDecodeMax: slTimes.length ? Number(Math.max(...slTimes).toFixed(2)) : null,
+        geomSyncAvg: gsTimes.length ? Number(avg(gsTimes).toFixed(2)) : null,
+        geomSyncMax: gsTimes.length ? Number(Math.max(...gsTimes).toFixed(2)) : null,
+      },
       ringSummary:
         slotRingHistory.length > 0
-          ? [0, 1, 2].map((rIdx) => ({
-              ring: rIdx,
-              zones: slotRingHistory[slotRingHistory.length - 1][rIdx].zones,
-              slotsSampled: slotRingHistory.length,
-              meanAbsLlr: Number(avg(slotRingHistory.map((s) => s[rIdx].meanAbsLlr)).toFixed(4)),
-              meanDiffMag: Number(avg(slotRingHistory.map((s) => s[rIdx].meanDiffMag)).toFixed(4)),
-              meanValidRatio: Number(avg(slotRingHistory.map((s) => s[rIdx].meanValidRatio)).toFixed(3)),
-              onesRatio: Number(avg(slotRingHistory.map((s) => s[rIdx].onesRatio)).toFixed(3)),
-            }))
+          ? [0, 1, 2].map((rIdx) => {
+              const latestBias = slotRingHistory[slotRingHistory.length - 1][rIdx].biasScale;
+              return {
+                ring: rIdx,
+                zones: slotRingHistory[slotRingHistory.length - 1][rIdx].zones,
+                slotsSampled: slotRingHistory.length,
+                meanAbsLlr: Number(avg(slotRingHistory.map((s) => s[rIdx].meanAbsLlr)).toFixed(4)),
+                meanDiffMag: Number(avg(slotRingHistory.map((s) => s[rIdx].meanDiffMag)).toFixed(4)),
+                meanValidRatio: Number(avg(slotRingHistory.map((s) => s[rIdx].meanValidRatio)).toFixed(3)),
+                onesRatio: Number(avg(slotRingHistory.map((s) => s[rIdx].onesRatio)).toFixed(3)),
+                biasScale: latestBias !== undefined ? Number(latestBias.toFixed(3)) : null,
+              };
+            })
           : null,
     },
     latestTelemetry: lastTelemetry
@@ -385,6 +405,13 @@ function buildDiagnosticSnapshot() {
           slotFired: lastTelemetry.slotFired,
           pilotAmp: lastTelemetry.pilotAmp !== undefined ? Number(lastTelemetry.pilotAmp.toFixed(4)) : null,
           onesRatio: lastTelemetry.onesRatio !== undefined ? Number(lastTelemetry.onesRatio.toFixed(3)) : null,
+          slotDecodeMs: lastTelemetry.slotDecodeMs !== undefined ? Number(lastTelemetry.slotDecodeMs.toFixed(2)) : null,
+          softSlotCount: lastTelemetry.softSlotCount ?? null,
+          tiltWarnStreak: lastTelemetry.tiltWarnStreak ?? null,
+          invalidEllipseCount: lastTelemetry.invalidEllipseCount ?? null,
+          projKConfidence:
+            lastTelemetry.projKConfidence !== undefined ? Number(lastTelemetry.projKConfidence.toFixed(3)) : null,
+          rsSkewMs: lastTelemetry.rsSkewMs !== undefined ? Number(lastTelemetry.rsSkewMs.toFixed(2)) : null,
           ringStats: (lastSlotRingStats ?? lastTelemetry.ringStats)?.map((r) => ({
             ring: r.ring,
             zones: r.zones,
@@ -392,6 +419,7 @@ function buildDiagnosticSnapshot() {
             meanDiffMag: Number(r.meanDiffMag.toFixed(4)),
             meanValidRatio: Number(r.meanValidRatio.toFixed(3)),
             onesRatio: Number(r.onesRatio.toFixed(3)),
+            biasScale: r.biasScale !== undefined ? Number(r.biasScale.toFixed(3)) : null,
           })) ?? null,
           assembler: lastTelemetry.assembler,
         }
@@ -406,6 +434,12 @@ function buildDiagnosticSnapshot() {
       ones: Number(s.onesRatio.toFixed(2)),
       gpu: s.usedGpuPolar,
       rx: s.receivedCount,
+      capMs: s.captureMs !== undefined ? Number(s.captureMs.toFixed(2)) : null,
+      wrkMs: s.workerMs !== undefined ? Number(s.workerMs.toFixed(2)) : null,
+      slMs: s.slotDecodeMs !== undefined ? Number(s.slotDecodeMs.toFixed(2)) : null,
+      gpuRoi: s.gpuRoiUsed ?? false,
+      softN: s.softSlotCount ?? null,
+      tiltS: s.tiltWarnStreak ?? null,
     })),
     eventLog: eventLogs,
   };
@@ -474,6 +508,13 @@ function updateScanDiagnosticsUi(tel: FrameTelemetry, meta: ScannerFrameMeta): v
     totalBlocks: tel.assembler.totalBlocks,
     rsErrors: tel.assembler.lastErrorsCorrected,
     usedGpuPolar: meta.usedGpuPolar,
+    captureMs: meta.captureMs,
+    workerMs: meta.workerMs,
+    slotDecodeMs: tel.slotDecodeMs,
+    geomSyncMs: meta.geomSyncMs,
+    gpuRoiUsed: meta.gpuRoiUsed,
+    softSlotCount: tel.softSlotCount,
+    tiltWarnStreak: tel.tiltWarnStreak,
   });
   if (telemetryHistory.length > MAX_HISTORY) telemetryHistory.shift();
 
