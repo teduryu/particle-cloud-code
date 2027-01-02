@@ -636,6 +636,7 @@ export class ParticleCloudDecoder {
   private rotJumpTargetRad = 0;
   private invalidEllipseStreak = 0;
   private lockAcquireStreak = 0;
+  private lockAcquireThetaRad = 0;
   private lowSnrStreak = 0;
   private rotDisagreeStreak = 0;
 
@@ -1844,21 +1845,24 @@ export class ParticleCloudDecoder {
         if (ellipse.tiltWarning) {
           this.lockAcquireStreak = 0;
         } else {
-          // Require consecutive confident slots when the orb is still small/far (a < 28px)
-          // or carrier amplitude is weak (< 0.012) to prevent premature false-angle locks while framing.
+          // Require >= 2 consecutive angle-consistent (±15°) slots before initial pilotLocked = true
+          // so half-filled 4-slot DFT windows never lock onto a transient 120° sidelobe (e.g. 240.5°).
+          // Small/far orbs (a < 28px) or weak carrier (< 0.012) require 3 slots unless SNR >= 2.35.
           const isWellFramed = ellipse.a >= 28 && this.pilotAmpEma >= 0.012;
-          const strongAcq = isWellFramed && snr >= 1.95;
-          const marginalAcq = snr >= 1.65 && this.pilotAmpEma >= 0.007;
-          const requiredStreak = isWellFramed ? 2 : snr >= 2.35 ? 2 : 3;
-          if (strongAcq) {
-            this.lockedThetaRad = candidateTheta;
-            this.pilotLocked = true;
-            this.lockAcquireStreak = 0;
-            this.rotJumpStreak = 0;
-            this.lowSnrStreak = 0;
-            this.rotDisagreeStreak = 0;
-          } else if (marginalAcq) {
-            this.lockAcquireStreak++;
+          const qualAcq = snr >= 1.65 && this.pilotAmpEma >= 0.007;
+          const requiredStreak = isWellFramed && snr >= 1.95 ? 2 : snr >= 2.35 ? 2 : 3;
+          if (qualAcq) {
+            const ACQ_CONSISTENCY_RAD = (15 * Math.PI) / 180;
+            const acqDiff = candidateTheta - this.lockAcquireThetaRad;
+            const dAcq = Math.abs(
+              ((((acqDiff + Math.PI) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI)) - Math.PI
+            );
+            if (this.lockAcquireStreak > 0 && dAcq <= ACQ_CONSISTENCY_RAD) {
+              this.lockAcquireStreak++;
+            } else {
+              this.lockAcquireStreak = 1;
+              this.lockAcquireThetaRad = candidateTheta;
+            }
             if (this.lockAcquireStreak >= requiredStreak) {
               this.lockedThetaRad = candidateTheta;
               this.pilotLocked = true;
