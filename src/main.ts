@@ -1,7 +1,8 @@
 import { DEFAULT_SLOT_DURATION_MS } from './core/modem.ts';
 import { EncodedMessage, encodeMessage } from './core/protocol.ts';
 import { PILOT_ZONE_LIST, ZONES } from './core/zones.ts';
-import { FrameTelemetry, ParticleCloudDecoder, ROI_SIZE } from './decoder/cvPipeline.ts';
+import { FrameTelemetry, OrbEllipse, ParticleCloudDecoder, ROI_SIZE } from './decoder/cvPipeline.ts';
+import { GpuPolarUnwarper } from './decoder/glUnwarp.ts';
 import { ParticleOrbRenderer } from './renderer/particleOrb.ts';
 import { synthesizeCameraFrame } from './simulator/opticalChannel.ts';
 
@@ -229,6 +230,10 @@ const roiCtx = roiCanvas.getContext('2d', { willReadFrequently: true })!;
 
 let scanStream: MediaStream | null = null;
 let scanWorker: Worker | null = null;
+let gpuUnwarper: GpuPolarUnwarper | null = null;
+let lastValidEllipse: OrbEllipse | null = null;
+let polarFrameCounter = 0;
+let lastPresentedFrames = -1;
 let scanBusy = false;
 let scanActive = false;
 let scanCompleted = false;
@@ -313,30 +318,69 @@ function updateScanUi(tel: FrameTelemetry) {
   }
 }
 
-function captureAndDispatchFrame(nowMs: number) {
-  if (!scanActive || !scanWorker) return;
-  if (!scanCompleted && !scanBusy && scanVideo.readyState >= 2 && scanVideo.videoWidth > 0) {
-    const vw = scanVideo.videoWidth;
-    const vh = scanVideo.videoHeight;
-    const side = Math.min(vw, vh);
-    const sx = (vw - side) * 0.5;
-    const sy = (vh - side) * 0.5;
+interface VideoFrameMeta {
+  presentationTime?: number;
+  captureTime?: number;
+  mediaTime: number;
+  presentedFrames?: number;
+}
 
-    roiCtx.drawImage(scanVideo, sx, sy, side, side, 0, 0, ROI_SIZE, ROI_SIZE);
-    const imgData = roiCtx.getImageData(0, 0, ROI_SIZE, ROI_SIZE);
-    scanBusy = true;
-    scanWorker.postMessage(
-      { type: 'frame', buffer: imgData.data.buffer, timeMs: nowMs, size: ROI_SIZE },
-      [imgData.data.buffer]
-    );
+function captureAndDispatchFrame(nowMs: number, meta?: VideoFrameMeta) {
+  if (!scanActive || !scanWorker) return;
+
+  // Prefer hardware captureTime / presentationTime from rVFC (never VOD mediaTime)
+  const frameTimeMs = meta?.captureTime ?? meta?.presentationTime ?? nowMs;
+  if (meta?.presentedFrames !== undefined) {
+    if (lastPresentedFrames >= 0 && meta.presentedFrames - lastPresentedFrames > 2) {
+      // Explicit dropped-frame burst detected; force a fresh ellipse sync next frame
+      polarFrameCounter = 0;
+    }
+    lastPresentedFrames = meta.presentedFrames;
+  }
+
+  if (!scanCompleted && !scanBusy && scanVideo.readyState >= 2 && scanVideo.videoWidth > 0) {
+    // Use zero-stall GPU 72×12 polar unwarp FBO on 5 of 6 frames once ellipse is locked;
+    // refresh 128×128 ellipse geometry every 6th frame (or when unlocked / fallback).
+    const useGpuPolar = gpuUnwarper !== null && lastValidEllipse !== null && polarFrameCounter % 6 !== 0;
+    polarFrameCounter++;
+
+    if (useGpuPolar) {
+      const polar = gpuUnwarper!.capturePolarFrame(scanVideo, frameTimeMs, lastValidEllipse!, ROI_SIZE);
+      if (polar) {
+        scanBusy = true;
+        scanWorker.postMessage(
+          {
+            type: 'polarFrame',
+            buffer: polar.polarRgba.buffer,
+            timeMs: polar.timeMs,
+            ellipse: polar.ellipse,
+          },
+          [polar.polarRgba.buffer]
+        );
+      }
+    } else {
+      const vw = scanVideo.videoWidth;
+      const vh = scanVideo.videoHeight;
+      const side = Math.min(vw, vh);
+      const sx = (vw - side) * 0.5;
+      const sy = (vh - side) * 0.5;
+
+      roiCtx.drawImage(scanVideo, sx, sy, side, side, 0, 0, ROI_SIZE, ROI_SIZE);
+      const imgData = roiCtx.getImageData(0, 0, ROI_SIZE, ROI_SIZE);
+      scanBusy = true;
+      scanWorker.postMessage(
+        { type: 'frame', buffer: imgData.data.buffer, timeMs: frameTimeMs, size: ROI_SIZE },
+        [imgData.data.buffer]
+      );
+    }
   }
 
   if ('requestVideoFrameCallback' in HTMLVideoElement.prototype) {
     (
       scanVideo as HTMLVideoElement & {
-        requestVideoFrameCallback: (cb: (now: number, meta: { mediaTime: number }) => void) => number;
+        requestVideoFrameCallback: (cb: (now: number, meta: VideoFrameMeta) => void) => number;
       }
-    ).requestVideoFrameCallback((now) => captureAndDispatchFrame(now));
+    ).requestVideoFrameCallback((now, frameMeta) => captureAndDispatchFrame(now, frameMeta));
   } else {
     requestAnimationFrame((now) => captureAndDispatchFrame(now));
   }
@@ -366,9 +410,27 @@ btnStartScan.addEventListener('click', async () => {
       if (worker !== scanWorker) return;
       scanBusy = false;
       if (ev.data.type === 'telemetry') {
+        if (ev.data.telemetry.ellipse.valid) {
+          lastValidEllipse = ev.data.telemetry.ellipse;
+        } else {
+          lastValidEllipse = null;
+        }
         updateScanUi(ev.data.telemetry);
       }
     };
+
+    if (!gpuUnwarper) {
+      try {
+        gpuUnwarper = new GpuPolarUnwarper();
+      } catch {
+        gpuUnwarper = null;
+      }
+    } else {
+      gpuUnwarper.resetPbo();
+    }
+    lastValidEllipse = null;
+    polarFrameCounter = 0;
+    lastPresentedFrames = -1;
 
     scanActive = true;
     btnStartScan.disabled = true;
@@ -389,6 +451,11 @@ function stopCamera() {
   scanVideo.srcObject = null;
   scanWorker?.terminate();
   scanWorker = null;
+  gpuUnwarper?.destroy();
+  gpuUnwarper = null;
+  lastValidEllipse = null;
+  polarFrameCounter = 0;
+  lastPresentedFrames = -1;
   btnStartScan.disabled = false;
   btnStopScan.disabled = true;
   viewfinderWrap.classList.remove('locking', 'done');
@@ -401,6 +468,9 @@ btnStopScan.addEventListener('click', stopCamera);
 btnResetScan.addEventListener('click', () => {
   scanCompleted = false;
   lastDecodedText = '';
+  lastValidEllipse = null;
+  polarFrameCounter = 0;
+  gpuUnwarper?.resetPbo();
   scanWorker?.postMessage({ type: 'reset' });
   viewfinderWrap.classList.remove('locking', 'done');
   scanOverlayCtx.clearRect(0, 0, scanOverlay.width, scanOverlay.height);
