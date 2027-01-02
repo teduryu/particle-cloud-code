@@ -55,6 +55,9 @@ export interface OpticalChannelParams {
   shotNoiseScale: number;     // Independent per-channel sqrt(Y) photon shot noise scale
   awbWarmShift: number;       // Warm tungsten AWB gain imbalance (0..1)
   ambientWarmVeil: number;    // Warm indoor ambient glass reflection veil (0..0.4, R > G > B)
+  awbDriftAmp?: number;       // Time-varying sinusoidal AE/AWB drift amplitude (0..0.5)
+  flickerAmp?: number;        // 50/60 Hz indoor ambient flicker amplitude (0..0.15)
+  chromaSubsample420?: boolean; // Simulate YUV 4:2:0 2x2 chroma subsampling
 }
 
 export interface SimulatedFrameMeta {
@@ -120,6 +123,9 @@ export const DEFAULT_CHANNEL_PARAMS: OpticalChannelParams = {
   shotNoiseScale: 0,
   awbWarmShift: 0,
   ambientWarmVeil: 0,
+  awbDriftAmp: 0,
+  flickerAmp: 0,
+  chromaSubsample420: false,
 };
 
 export interface BenchmarkPreset {
@@ -127,6 +133,7 @@ export interface BenchmarkPreset {
   label: string;
   fps: number;
   maxSeconds: number;
+  frameJitterMs?: number;
   params: Partial<OpticalChannelParams>;
 }
 
@@ -686,13 +693,16 @@ export function synthesizeCameraFrame(
     applySeparableBlur(rgbLin, size, p.blurSigmaPx, buf);
   }
 
-  // Sensor ISP: linear Night Shift / AWB gains -> sRGB -> independent per-channel shot & read noise
+  // Sensor ISP: linear Night Shift / AWB gains (+ optional dynamic AE/AWB drift & 50Hz flicker) -> sRGB
   const nsB = 1 - 0.55 * p.nightShift;
   const nsG = 1 - 0.14 * p.nightShift;
   const nsR = 1 + 0.10 * p.nightShift;
-  const awbR = 1 + 0.24 * p.awbWarmShift;
-  const awbG = 1 + 0.04 * p.awbWarmShift;
-  const awbB = 1 - 0.34 * p.awbWarmShift;
+  const dynAwb = (p.awbDriftAmp ?? 0) * Math.sin(2 * Math.PI * 0.45 * (timeMs / 1000));
+  const effAwb = p.awbWarmShift + dynAwb;
+  const flickerGain = 1 + (p.flickerAmp ?? 0) * Math.sin(2 * Math.PI * 50 * (timeMs / 1000));
+  const awbR = (1 + 0.24 * effAwb) * flickerGain;
+  const awbG = (1 + 0.04 * effAwb) * flickerGain;
+  const awbB = (1 - 0.34 * effAwb) * flickerGain;
 
   for (let i = 0, px = 0; i < size * size; i++, px += 3) {
     let lR = rgbLin[px] * nsR * awbR;
@@ -723,6 +733,40 @@ export function synthesizeCameraFrame(
     rgba[idx + 1] = Math.max(0, Math.min(255, Math.round(gF)));
     rgba[idx + 2] = Math.max(0, Math.min(255, Math.round(bF)));
     rgba[idx + 3] = 255;
+  }
+
+  // Optional YUV 4:2:0 2×2 chroma subsampling (BT.709-like luma preserved, R-Y & B-Y averaged in 2×2 blocks)
+  if (p.chromaSubsample420) {
+    for (let y = 0; y < size - 1; y += 2) {
+      for (let x = 0; x < size - 1; x += 2) {
+        const i00 = (y * size + x) * 4;
+        const i10 = i00 + 4;
+        const i01 = ((y + 1) * size + x) * 4;
+        const i11 = i01 + 4;
+        const y00 = 0.2126 * rgba[i00] + 0.7152 * rgba[i00 + 1] + 0.0722 * rgba[i00 + 2];
+        const y10 = 0.2126 * rgba[i10] + 0.7152 * rgba[i10 + 1] + 0.0722 * rgba[i10 + 2];
+        const y01 = 0.2126 * rgba[i01] + 0.7152 * rgba[i01 + 1] + 0.0722 * rgba[i01 + 2];
+        const y11 = 0.2126 * rgba[i11] + 0.7152 * rgba[i11 + 1] + 0.0722 * rgba[i11 + 2];
+        const cb = 0.25 * (
+          (rgba[i00 + 2] - y00) + (rgba[i10 + 2] - y10) +
+          (rgba[i01 + 2] - y01) + (rgba[i11 + 2] - y11)
+        );
+        const cr = 0.25 * (
+          (rgba[i00] - y00) + (rgba[i10] - y10) +
+          (rgba[i01] - y01) + (rgba[i11] - y11)
+        );
+        const cg = -(0.2126 * cr + 0.0722 * cb) / 0.7152;
+        const indices = [i00, i10, i01, i11];
+        const ys = [y00, y10, y01, y11];
+        for (let k = 0; k < 4; k++) {
+          const idx = indices[k];
+          const yv = ys[k];
+          rgba[idx] = Math.max(0, Math.min(255, Math.round(yv + cr)));
+          rgba[idx + 1] = Math.max(0, Math.min(255, Math.round(yv + cg)));
+          rgba[idx + 2] = Math.max(0, Math.min(255, Math.round(yv + cb)));
+        }
+      }
+    }
   }
 
   return rgba;

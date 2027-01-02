@@ -37,7 +37,7 @@ export const PILOT_BINS = 120; // 3° angular resolution (exact 30/10/6 bins per
 
 const MAX_SAMPLES_PER_BIN = 64;
 const MAX_FRAME_BUFFER = 72;
-const MAX_SOFT_SLOT_RING = 96;
+const MAX_SOFT_SLOT_RING = 288;
 const RIM_RAYS = 36; // 10° angular rays for glare-immune outer-rim refinement
 
 export interface OrbEllipse {
@@ -617,14 +617,15 @@ export class ParticleCloudDecoder {
   private readonly zoneDcFlipCount = new Uint8Array(TOTAL_ZONES);
   private readonly dataDiffMag = new Float32Array(DATA_ZONES);
   private readonly dataPairMid = new Float32Array(DATA_ZONES);
-  private readonly dataCohLlr = new Float32Array(DATA_ZONES);
   private readonly dataValidRatio = new Float32Array(DATA_ZONES);
   private readonly dataGlareScale = new Float32Array(DATA_ZONES);
 
 
   private readonly softSlotPool: Float32Array[] = [];
+  private readonly softSlotWeights = new Float32Array(MAX_SOFT_SLOT_RING);
   private softSlotCount = 0;
   private softSlotHead = 0;
+  private frameDtEmaMs = 33.33;
   private readonly avgSoft256 = new Float32Array(RS_PROFILE_SHORT.n * 8);
   private readonly avgSoft384 = new Float32Array(RS_PROFILE_STANDARD.n * 8);
   private readonly bothProfiles = [RS_PROFILE_SHORT, RS_PROFILE_STANDARD] as const;
@@ -671,6 +672,8 @@ export class ParticleCloudDecoder {
     this.prevZoneDiffs.fill(0);
     this.softSlotCount = 0;
     this.softSlotHead = 0;
+    this.softSlotWeights.fill(1);
+    this.frameDtEmaMs = 33.33;
     this.lockedThetaRad = 0;
     this.pilotLocked = false;
     this.rotJumpStreak = 0;
@@ -835,7 +838,7 @@ export class ParticleCloudDecoder {
           const sigma = this.tukeyOut[1];
           sigOut[bin] = est;
           // Reliability weight: scales with valid pixel fraction and inverse robust variance
-          wOut[bin] = validRatio / (1 + sigma * sigma * 400);
+          wOut[bin] = validRatio / (1 + sigma * sigma * 100);
         }
       }
     }
@@ -879,7 +882,7 @@ export class ParticleCloudDecoder {
           const est = this.tukeyOut[0];
           const sigma = this.tukeyOut[1];
           sigOut[bin] = est;
-          wOut[bin] = validRatio / (1 + sigma * sigma * 400);
+          wOut[bin] = validRatio / (1 + sigma * sigma * 100);
         }
       }
     }
@@ -1037,7 +1040,6 @@ export class ParticleCloudDecoder {
       const dz = DATA_ZONE_LIST[i];
       const z = dz.id;
       const r = dz.ring;
-      const refAmp = r === 0 ? refAmp0 : r === 1 ? refAmp1 : refAmp2;
       const total = this.zoneTotalBins[z];
       const wSum = this.zoneWeightSums[z];
       const validRatio = total > 0 ? wSum / total : 0;
@@ -1050,13 +1052,6 @@ export class ParticleCloudDecoder {
         const pairMid = 0.5 * (currVal + prevVal);
         this.dataDiffMag[i] = diffMag;
         this.dataPairMid[i] = pairMid;
-
-        const dcZ = this.zoneExtInit[z] ? this.zoneDcEma[z] : pairMid;
-        const zoneAmp = this.zoneExtInit[z] ? Math.max(0.45 * refAmp, 0.5 * this.zoneMaxEma[z]) : refAmp;
-        const ampScale = Math.max(zoneAmp, 0.004);
-        const rawCoh = -((currVal - dcZ) * (prevVal - dcZ)) / ampScale;
-        const cap = 2.5 * ampScale;
-        this.dataCohLlr[i] = Math.max(-cap, Math.min(cap, rawCoh));
 
         // Glare-washout erasure: when a zone's local chroma depth collapses relative to
         // the outer pilots (even under Night Shift where |pilotDcEma|≈0.015), attenuate or
@@ -1119,11 +1114,8 @@ export class ParticleCloudDecoder {
           refAmp * 0.28,
           Math.min(refAmp * 2.40, rawHalf)
         );
-        const envLlr = diffMag - localHalfStep;
-        const rawLlr =
-          this.zoneDcFlipCount[z] >= 2
-            ? 0.35 * this.dataCohLlr[i] + 0.65 * envLlr
-            : envLlr;
+        // Use 100% DC-free envelope LLR (immune to real-camera AE/AWB/flicker -δ²/A drift bias)
+        const rawLlr = diffMag - localHalfStep;
         const llr = rawLlr * validRatio * glareScale;
         this.zoneDiffs[z] = llr;
         if (glareScale > 0) {
@@ -1167,6 +1159,8 @@ export class ParticleCloudDecoder {
     this.lockAcquireStreak = 0;
     this.lowSnrStreak = 0;
     this.rotDisagreeStreak = 0;
+    this.softSlotHead = 0;
+    this.softSlotCount = 0;
     this.pllTracker.resetCrossing();
     if (this.invalidEllipseStreak >= 2) {
       this.frameHead = 0;
@@ -1175,7 +1169,7 @@ export class ParticleCloudDecoder {
       this.projGridEma.fill(0);
       this.pilotDcInitialized = false;
       this.zoneExtInit.fill(0);
-    this.ringAmpInit.fill(0);
+      this.ringAmpInit.fill(0);
       this.zoneDcFlipCount.fill(0);
     }
   }
@@ -1246,7 +1240,8 @@ export class ParticleCloudDecoder {
   async processPolarFrame(
     polarRgba: Uint8ClampedArray,
     timeMs: number,
-    ellipse: OrbEllipse
+    ellipse: OrbEllipse,
+    appliedKOverride?: number
   ): Promise<FrameTelemetry> {
     if (!ellipse.valid) {
       this.handleEllipseLoss();
@@ -1277,7 +1272,12 @@ export class ParticleCloudDecoder {
       };
     }
 
-    const appliedK = Number.isFinite(ellipse.projK) ? ellipse.projK! : 0;
+    const appliedK =
+      appliedKOverride !== undefined && Number.isFinite(appliedKOverride)
+        ? appliedKOverride
+        : Number.isFinite(ellipse.projK)
+          ? ellipse.projK!
+          : 0;
     const trackedEllipse = this.geomTracker.predict(ellipse, timeMs);
     if (this.geomTracker.getProjKConfidence() < 0.5) {
       trackedEllipse.projK = appliedK;
@@ -1434,6 +1434,7 @@ export class ParticleCloudDecoder {
   ): Promise<FrameTelemetry> {
     const prevFrameMs = this.lastProcessedTimeMs;
     const frameDtMs = prevFrameMs > -1e8 ? Math.max(8, Math.min(80, timeMs - prevFrameMs)) : 33.33;
+    this.frameDtEmaMs = prevFrameMs > -1e8 ? 0.85 * this.frameDtEmaMs + 0.15 * frameDtMs : frameDtMs;
     this.lastProcessedTimeMs = timeMs;
     this.rsComp.observeFrameTime(timeMs);
 
@@ -1446,8 +1447,10 @@ export class ParticleCloudDecoder {
       this.projGridEma.fill(0);
       this.pilotDcInitialized = false;
       this.zoneExtInit.fill(0);
-    this.ringAmpInit.fill(0);
+      this.ringAmpInit.fill(0);
       this.zoneDcFlipCount.fill(0);
+      this.softSlotHead = 0;
+      this.softSlotCount = 0;
       this.lockAcquireStreak = 0;
       this.pllTracker.resetCrossing();
       return {
@@ -1472,7 +1475,7 @@ export class ParticleCloudDecoder {
 
     const slotMs = this.slotDurationMs;
     // Guard against the 16.7 ms raised-cosine ramp at slot boundaries while preserving >=72% active window
-    const edgeGuard = Math.min(8, slotMs * 0.08);
+    const edgeGuard = this.frameDtEmaMs <= 22 ? Math.min(14, slotMs * 0.14) : Math.min(8, slotMs * 0.08);
     const rsSkewMs = this.rsComp.getSkewMs();
 
     // Precompute per-bin vertical ROI offset yFrac ∈ [-0.5, +0.5] with projective foreshortening
@@ -1655,8 +1658,8 @@ export class ParticleCloudDecoder {
     let sumSq = 0;
 
     const maxPhysK = Math.min(
-      0.35,
-      0.55 * Math.sqrt(Math.max(0, 1 - ellipse.aspectRatio * ellipse.aspectRatio))
+      0.28,
+      0.42 * Math.sqrt(Math.max(0, 1 - ellipse.aspectRatio * ellipse.aspectRatio))
     );
 
     // Engage Stage-B projective boost when perspective tilt can produce >=0.06 boost
@@ -1681,8 +1684,9 @@ export class ParticleCloudDecoder {
             bestSnrForLock = evSnr;
           }
         }
-        // Require a clear +12% margin over dk=0 before adopting a non-zero projective boost
-        if (bestGridIdx !== zeroIdx && bestGridScore < this.projGridEma[zeroIdx] * 1.12) {
+        // Require a clear margin over dk=0 (+18% near-frontal AR>=0.90, +12% tilted) before adopting non-zero boost
+        const dkZeroMargin = ellipse.aspectRatio >= 0.90 ? 1.18 : 1.12;
+        if (bestGridIdx !== zeroIdx && bestGridScore < this.projGridEma[zeroIdx] * dkZeroMargin) {
           bestGridIdx = zeroIdx;
         }
         bestDeltaK = PROJ_GRID_DELTAS[bestGridIdx];
@@ -1788,10 +1792,12 @@ export class ParticleCloudDecoder {
           this.lockedThetaRad = candidateTheta;
           this.rotJumpStreak = 0;
           this.rotDisagreeStreak = 0;
-          // Zones have rotated onto new physical sectors; clear per-zone DC/envelope history
+          // Zones have rotated onto new physical sectors; clear per-zone DC/envelope & soft-slot history
           this.zoneExtInit.fill(0);
-    this.ringAmpInit.fill(0);
+          this.ringAmpInit.fill(0);
           this.zoneDcFlipCount.fill(0);
+          this.softSlotHead = 0;
+          this.softSlotCount = 0;
         } else {
           activeTheta = this.lockedThetaRad;
         }
@@ -1848,8 +1854,21 @@ export class ParticleCloudDecoder {
           // Require >= 2 consecutive angle-consistent (±15°) slots before initial pilotLocked = true
           // so half-filled 4-slot DFT windows never lock onto a transient 120° sidelobe (e.g. 240.5°).
           // Small/far orbs (a < 28px) or weak carrier (< 0.012) require 3 slots unless SNR >= 2.35.
+          // Peak-to-second-peak check (excluding ±24° = ±8 bins around bestShift) to reject 1-pilot false locks
+          let secondPeakEma = 0;
+          for (let s = 0; s < PILOT_BINS; s++) {
+            const dist = Math.min(
+              (s - bestShift + PILOT_BINS) % PILOT_BINS,
+              (bestShift - s + PILOT_BINS) % PILOT_BINS
+            );
+            if (dist > 8 && this.rotationPowerEma[s] > secondPeakEma) {
+              secondPeakEma = this.rotationPowerEma[s];
+            }
+          }
+          const peakRatio = secondPeakEma > 1e-12 ? bestEma / secondPeakEma : 10;
+          const minPeakRatio = snr >= 2.35 ? 1.35 : 1.60;
           const isWellFramed = ellipse.a >= 28 && this.pilotAmpEma >= 0.012;
-          const qualAcq = snr >= 1.65 && this.pilotAmpEma >= 0.007;
+          const qualAcq = snr >= 1.65 && this.pilotAmpEma >= 0.007 && peakRatio >= minPeakRatio;
           const requiredStreak = isWellFramed && snr >= 1.95 ? 2 : snr >= 2.35 ? 2 : 3;
           if (qualAcq) {
             const ACQ_CONSISTENCY_RAD = (15 * Math.PI) / 180;
@@ -1870,12 +1889,16 @@ export class ParticleCloudDecoder {
               this.rotJumpStreak = 0;
               this.lowSnrStreak = 0;
               this.rotDisagreeStreak = 0;
+              // Flush any pre-lock or wrong-angle slots so soft combining starts clean
+              this.softSlotHead = 0;
+              this.softSlotCount = 0;
             }
           } else {
             this.lockAcquireStreak = 0;
           }
         }
       } else {
+        this.geomTracker.noteSlotSnr(snr);
         if (snr < 1.35 || this.pilotAmpEma < 0.006) {
           this.lowSnrStreak++;
           if (this.lowSnrStreak >= 4) {
@@ -1884,6 +1907,8 @@ export class ParticleCloudDecoder {
             this.lowSnrStreak = 0;
             this.rotJumpStreak = 0;
             this.rotDisagreeStreak = 0;
+            this.softSlotHead = 0;
+            this.softSlotCount = 0;
             for (let s = 0; s < PILOT_BINS; s++) this.rotationPowerEma[s] *= 0.25;
           }
         } else {
@@ -1904,8 +1929,10 @@ export class ParticleCloudDecoder {
               this.rotDisagreeStreak = 0;
               this.rotJumpStreak = 0;
               this.zoneExtInit.fill(0);
-    this.ringAmpInit.fill(0);
+              this.ringAmpInit.fill(0);
               this.zoneDcFlipCount.fill(0);
+              this.softSlotHead = 0;
+              this.softSlotCount = 0;
             }
           }
         }
@@ -1937,15 +1964,15 @@ export class ParticleCloudDecoder {
           const diffMag = this.dataDiffMag[i];
           const clampedObs = Math.max(0.60 * refAmp, Math.min(4.00 * refAmp, diffMag));
           if (!this.zoneExtInit[z]) {
-            this.zoneMaxEma[z] = 1.70 * refAmp;
+            this.zoneMaxEma[z] = 1.65 * refAmp;
             this.zoneDcEma[z] = this.dataPairMid[i];
             this.zoneDcFlipCount[z] = 0;
             this.zoneExtInit[z] = 1;
           } else if (diffMag > this.zoneMaxEma[z]) {
-            this.zoneMaxEma[z] = 0.78 * this.zoneMaxEma[z] + 0.22 * clampedObs;
+            this.zoneMaxEma[z] = 0.86 * this.zoneMaxEma[z] + 0.14 * clampedObs;
           } else {
-            const target = Math.max(clampedObs, 0.72 * refAmp);
-            this.zoneMaxEma[z] = 0.88 * this.zoneMaxEma[z] + 0.12 * target;
+            const target = Math.max(clampedObs, 0.68 * refAmp);
+            this.zoneMaxEma[z] = 0.86 * this.zoneMaxEma[z] + 0.14 * target;
           }
           if (this.dataGlareScale[i] >= 0.25 && diffMag > flipThresh) {
             if (this.zoneDcFlipCount[z] === 0) {
@@ -1959,22 +1986,35 @@ export class ParticleCloudDecoder {
       }
 
       const alpha = this.pllStepOut[1];
-      const slotRingIdx = (this.softSlotHead + this.softSlotCount) % MAX_SOFT_SLOT_RING;
-      if (this.softSlotCount === MAX_SOFT_SLOT_RING) {
-        this.softSlotHead = (this.softSlotHead + 1) % MAX_SOFT_SLOT_RING;
-      } else {
-        this.softSlotCount++;
-      }
+      const slotRingIdx = this.pilotLocked
+        ? (this.softSlotHead + this.softSlotCount) % MAX_SOFT_SLOT_RING
+        : 0;
       const soft32 = this.softSlotPool[slotRingIdx];
       for (let i = 0; i < DATA_ZONES; i++) {
         const dz = DATA_ZONE_LIST[i];
         soft32[dz.dataBitIndex] =
           (1 - alpha) * this.prevZoneDiffs[dz.id] + alpha * this.zoneDiffs[dz.id];
       }
+      if (this.pilotLocked) {
+        const meanValidAll =
+          (this.ringStatsOut[0].meanValidRatio +
+            this.ringStatsOut[1].meanValidRatio +
+            this.ringStatsOut[2].meanValidRatio) /
+          3;
+        this.softSlotWeights[slotRingIdx] = Math.max(
+          0.25,
+          Math.min(2.0, Math.max(0, snr) * Math.max(0.25, meanValidAll))
+        );
+        if (this.softSlotCount === MAX_SOFT_SLOT_RING) {
+          this.softSlotHead = (this.softSlotHead + 1) % MAX_SOFT_SLOT_RING;
+        } else {
+          this.softSlotCount++;
+        }
+      }
 
       const st = await this.assembler.pushSoftSlot(soft32, this.pilotLocked);
 
-      if (!st.complete && this.softSlotCount >= 16) {
+      if (!st.complete && this.pilotLocked && this.softSlotCount >= 16) {
         const n = this.softSlotCount;
         const activeProf = this.assembler.getActiveProfile();
         let tryProfiles: readonly typeof RS_PROFILE_SHORT[];
@@ -2005,26 +2045,41 @@ export class ParticleCloudDecoder {
             for (const slip of [0, -1, 1]) {
               const period = basePeriod + slip;
               if (period < S || n < period + S) continue;
-              // For ±1 slip candidates, require positive soft-bit correlation before combining
-              if (slip !== 0) {
+
+              // Seed avgBuf with pass 0 (current window) weighted by per-slot SNR × validity
+              avgBuf.fill(0);
+              for (let s = 0; s < S; s++) {
+                const curIdx = (this.softSlotHead + n - S + s) % MAX_SOFT_SLOT_RING;
+                const curVec = this.softSlotPool[curIdx];
+                const curW = this.softSlotWeights[curIdx];
+                const base = s * DATA_ZONES;
+                for (let b = 0; b < DATA_ZONES; b++) avgBuf[base + b] = curVec[b] * curW;
+              }
+
+              // Per-pass correlation gating (dot > 0) for ALL slips (including slip === 0):
+              // prevents shaky/uncorrelated passes from poisoning clean passes and skips dead windows.
+              let combinedPasses = 1;
+              for (let passIdx = 1; passIdx < 5; passIdx++) {
+                const lagBase = n - S - passIdx * period;
+                if (lagBase < 0) break;
                 let dot = 0;
                 for (let s = 0; s < S; s++) {
                   const curVec = this.softSlotPool[(this.softSlotHead + n - S + s) % MAX_SOFT_SLOT_RING];
-                  const lagVec = this.softSlotPool[(this.softSlotHead + n - S + s - period) % MAX_SOFT_SLOT_RING];
+                  const lagVec = this.softSlotPool[(this.softSlotHead + lagBase + s) % MAX_SOFT_SLOT_RING];
                   for (let b = 0; b < DATA_ZONES; b++) dot += curVec[b] * lagVec[b];
                 }
                 if (dot <= 0) continue;
-              }
-              avgBuf.fill(0);
-              for (let s = 0; s < S; s++) {
-                let passes = 0;
-                for (let rel = n - S + s; rel >= 0 && passes < 4; rel -= period) {
-                  const vec = this.softSlotPool[(this.softSlotHead + rel) % MAX_SOFT_SLOT_RING];
+                for (let s = 0; s < S; s++) {
+                  const lagIdx = (this.softSlotHead + lagBase + s) % MAX_SOFT_SLOT_RING;
+                  const lagVec = this.softSlotPool[lagIdx];
+                  const lagW = this.softSlotWeights[lagIdx];
                   const base = s * DATA_ZONES;
-                  for (let b = 0; b < DATA_ZONES; b++) avgBuf[base + b] += vec[b];
-                  passes++;
+                  for (let b = 0; b < DATA_ZONES; b++) avgBuf[base + b] += lagVec[b] * lagW;
                 }
+                combinedPasses++;
               }
+
+              if (combinedPasses < 2) continue;
               const ok = await this.assembler.tryDecodeSoftWindow(avgBuf, prof, this.pilotLocked);
               if (ok) {
                 combinedOk = true;

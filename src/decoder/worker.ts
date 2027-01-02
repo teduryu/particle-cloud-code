@@ -42,9 +42,10 @@ self.onmessage = async (ev: MessageEvent<WorkerInboundMessage>) => {
     const roiRgba = new Uint8ClampedArray(msg.roiBuffer);
     const updatedEllipse = decoder.updateGeometryOnly(roiRgba, msg.timeMs, msg.roiSize || ROI_SIZE);
     const polarRgba = new Uint8ClampedArray(msg.polarBuffer);
-    // Keep signal buffer 100% GPU-uniform: pass updatedEllipse into processPolarFrame
-    // (if updatedEllipse.valid is false, processPolarFrame cleanly returns lost-ellipse telemetry).
-    const telemetry = await decoder.processPolarFrame(polarRgba, msg.timeMs, updatedEllipse);
+    // Pass the exact projK used by the GPU shader (msg.ellipse.projK) as appliedKOverride so
+    // polar pixels are never attributed to the post-update geometry, while returning updatedEllipse for the next frame.
+    const appliedK = Number.isFinite(msg.ellipse.projK) ? msg.ellipse.projK! : 0;
+    const telemetry = await decoder.processPolarFrame(polarRgba, msg.timeMs, updatedEllipse, appliedK);
     self.postMessage({ type: 'telemetry', telemetry });
   }
 };

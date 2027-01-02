@@ -325,8 +325,8 @@ const hardScratch32 = new Uint8Array(RS_PROFILE_SHORT.n);
 const hardScratch48 = new Uint8Array(RS_PROFILE_STANDARD.n);
 const candScratch32 = new Uint8Array(RS_PROFILE_SHORT.n);
 const candScratch48 = new Uint8Array(RS_PROFILE_STANDARD.n);
-const weakIdxScratch = new Int32Array(6);
-const weakAbsScratch = new Float64Array(6);
+const weakIdxScratch = new Int32Array(8);
+const weakAbsScratch = new Float64Array(8);
 const byteRelScratch = new Float64Array(RS_PROFILE_STANDARD.n);
 const erasureIdxScratch = new Int32Array(RS_PROFILE_STANDARD.nsym);
 const erasureRelScratch = new Float64Array(RS_PROFILE_STANDARD.nsym);
@@ -422,16 +422,16 @@ export interface AssemblerStatus {
 }
 
 /**
- * Chase-4 / Locked-Shift Chase-6 Soft-Decision RS + CRC-24 decoder.
+ * Chase-4 / Locked-Shift Chase-7 Soft-Decision RS + CRC-24 decoder.
  * - Default live-tick search uses Chase-4 (16 patterns).
- * - When cyclic shift is locked, Chase-6 (64 patterns) runs on the single locked shift only.
+ * - When cyclic shift is locked, Chase-7 (128 patterns) runs on the single locked shift only.
  */
 export function decodeSuperframeSoft(
   softBits: Float32Array,
   profile: RsProfile = softBits.length === RS_PROFILE_STANDARD.n * 8
     ? RS_PROFILE_STANDARD
     : RS_PROFILE_SHORT,
-  chaseDepth: 4 | 6 = 4,
+  chaseDepth: 4 | 6 | 7 = 4,
   allowGmd = true
 ): DecodedBlock | null {
   const numBits = profile.n * 8;
@@ -679,23 +679,26 @@ export class CarouselAssembler {
     const aligned = profile.n === RS_PROFILE_STANDARD.n ? this.alignedSoft48 : this.alignedSoft32;
     const S = profile.slots;
 
-    // 1. If cyclic shift is locked and pilot is locked, try Chase-6 on the SINGLE locked shift first
+    // 1. If cyclic shift is locked and pilot is locked, try Chase-7 on the SINGLE locked shift first
+    let testedLockedShift = -1;
     if (this.activeProfile?.id === profile.id && this.lockedShiftPhase !== null) {
       const basePhase = (this.totalSlotsPushed - S) % S;
       const lockedShift = (((this.lockedShiftPhase - basePhase) % S) + S) % S;
+      testedLockedShift = lockedShift;
       for (let i = 0; i < S; i++) {
         const srcOff = ((lockedShift + i) % S) * DATA_ZONES;
         aligned.set(softWindow.subarray(srcOff, srcOff + DATA_ZONES), i * DATA_ZONES);
       }
-      const decoded = decodeSuperframeSoft(aligned, profile, pilotLocked ? 6 : 4, pilotLocked);
+      const decoded = decodeSuperframeSoft(aligned, profile, pilotLocked ? 7 : 4, pilotLocked);
       if (decoded) {
         await this.acceptBlock(decoded);
         return true;
       }
     }
 
-    // 2. Fallback: Chase-4 across all S cyclic shifts (GMD erasures enabled only when pilotLocked)
+    // 2. Fallback: Chase-4 across remaining cyclic shifts (GMD erasures enabled only when pilotLocked)
     for (let shift = 0; shift < S; shift++) {
+      if (shift === testedLockedShift) continue;
       for (let i = 0; i < S; i++) {
         const srcOff = ((shift + i) % S) * DATA_ZONES;
         aligned.set(softWindow.subarray(srcOff, srcOff + DATA_ZONES), i * DATA_ZONES);

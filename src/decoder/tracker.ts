@@ -50,6 +50,9 @@ export class GeometryKalmanTracker {
   private projK = 0;
   private projKConfidence = 0;
   private projKLockedAr = 1.0;
+  private projKCandidate = 0;
+  private projKConfirmStreak = 0;
+  private lowSnrProjStreak = 0;
 
   // Preallocated output ellipse (zero-GC hot path)
   private readonly outEllipse: OrbEllipse = {
@@ -83,6 +86,9 @@ export class GeometryKalmanTracker {
     this.projK = 0;
     this.projKConfidence = 0;
     this.projKLockedAr = 1.0;
+    this.projKCandidate = 0;
+    this.projKConfirmStreak = 0;
+    this.lowSnrProjStreak = 0;
   }
 
   getProjK(): number {
@@ -161,6 +167,9 @@ export class GeometryKalmanTracker {
       this.projK = 0;
       this.projKConfidence = 0;
       this.projKLockedAr = meas.aspectRatio;
+      this.projKCandidate = 0;
+      this.projKConfirmStreak = 0;
+      this.lowSnrProjStreak = 0;
       this.initialized = true;
       this.lastTimeMs = timeMs;
       return this.fillOut(meas, meas.aspectRatio);
@@ -242,9 +251,10 @@ export class GeometryKalmanTracker {
       this.projK *= 0.75;
       if (Math.abs(this.projK) < 0.01) this.projK = 0;
       this.projKConfidence = Math.max(0, this.projKConfidence - 0.20);
+      if (this.projKConfidence < 0.5) this.projKConfirmStreak = 0;
     } else {
       const sinTilt = Math.sqrt(Math.max(0, 1 - aspectRatio * aspectRatio));
-      const maxPhysK = Math.min(0.35, sinTilt * 0.55);
+      const maxPhysK = Math.min(0.28, sinTilt * 0.42);
       if (Math.abs(this.projK) > maxPhysK) {
         this.projK = Math.sign(this.projK) * (0.75 * Math.abs(this.projK) + 0.25 * maxPhysK);
       }
@@ -252,6 +262,7 @@ export class GeometryKalmanTracker {
       // (catches slow user posture transitions like AR=0.74 -> AR=0.94 over 1-2s).
       if (this.projKConfidence >= 0.5 && Math.abs(aspectRatio - this.projKLockedAr) > 0.06) {
         this.projKConfidence = 0.35;
+        this.projKConfirmStreak = 0;
       }
     }
 
@@ -265,17 +276,52 @@ export class GeometryKalmanTracker {
     const targetK = composeProjectiveBoost(appliedK, deltaK);
     if (snr < 1.15) return this.projK;
 
+    const aspectRatio = this.b / Math.max(1, this.a);
+    const sinTilt = Math.sqrt(Math.max(0, 1 - aspectRatio * aspectRatio));
+    const maxPhysK = Math.min(0.28, sinTilt * 0.42);
+    const clampedTarget = Math.max(-maxPhysK, Math.min(maxPhysK, targetK));
+
     if (this.projKConfidence < 0.5) {
-      // Fast acquisition lock on first confident Stage-B detection
-      this.projK = targetK;
-      this.projKConfidence = 1.0;
-      this.projKLockedAr = this.b / Math.max(1, this.a);
+      // Require 2 consecutive consistent Stage-B detections before locking projKConfidence = 1.0
+      if (this.projKConfirmStreak > 0 && Math.abs(clampedTarget - this.projKCandidate) <= 0.05) {
+        this.projKConfirmStreak++;
+        this.projK = 0.5 * (this.projKCandidate + clampedTarget);
+        this.projKConfidence = 1.0;
+        this.projKLockedAr = aspectRatio;
+        this.lowSnrProjStreak = 0;
+      } else {
+        this.projKCandidate = clampedTarget;
+        this.projKConfirmStreak = 1;
+        this.projK = 0.5 * this.projK + 0.5 * clampedTarget;
+        this.projKConfidence = 0.40;
+      }
     } else {
       const alpha = snr > 1.7 ? 0.35 : 0.20;
-      this.projK = Math.max(-0.48, Math.min(0.48, (1 - alpha) * this.projK + alpha * targetK));
+      this.projK = Math.max(-maxPhysK, Math.min(maxPhysK, (1 - alpha) * this.projK + alpha * clampedTarget));
       this.projKConfidence = Math.min(1.0, this.projKConfidence + 0.1);
     }
     return this.projK;
+  }
+
+  /**
+   * Self-heal a trapped/bad projK lock when sustained low pilot SNR persists at steady tilt.
+   */
+  noteSlotSnr(snr: number): void {
+    if (this.projKConfidence >= 0.5 && Math.abs(this.projK) > 0.04) {
+      if (snr < 1.85) {
+        this.lowSnrProjStreak++;
+        if (this.lowSnrProjStreak >= 4) {
+          this.projKConfidence = 0.35;
+          this.projKConfirmStreak = 0;
+          this.projK *= 0.6;
+          this.lowSnrProjStreak = 0;
+        }
+      } else {
+        this.lowSnrProjStreak = 0;
+      }
+    } else {
+      this.lowSnrProjStreak = 0;
+    }
   }
 }
 

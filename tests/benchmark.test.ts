@@ -79,8 +79,12 @@ async function runSingleTrial(
   let centerErrSum = 0;
   let centerErrCount = 0;
 
+  const jitterMs = preset.frameJitterMs ?? 0;
+  let lastTimeMs = t0 - frameDt;
   for (let f = 0; f < totalFrames; f++) {
-    const timeMs = t0 + f * frameDt;
+    const rawTimeMs = t0 + f * frameDt + (jitterMs > 0 ? (rng() - 0.5) * 2 * jitterMs : 0);
+    const timeMs = Math.max(lastTimeMs + 4, rawTimeMs);
+    lastTimeMs = timeMs;
     const rgba = synthesizeCameraFrame(encoded, timeMs, preset.params, rng, scratch, meta);
     const start = performance.now();
     const tel = await decoder.processFrame(rgba, timeMs);
@@ -274,4 +278,44 @@ describe('Realistic Optical Channel Benchmark Harness (v5 Phase 4 — Audited)',
     }
     expect(falseAccepts).toBe(0);
   }, 30000);
+
+  it('decodes 46 B URL under realistic iPhone 60fps impairments (dynamic AWB, 50Hz flicker, 4:2:0, jitter)', async () => {
+    const url46 = 'https://teduryu.github.io/particle-cloud-code/';
+    expect(new TextEncoder().encode(url46).length).toBe(46);
+
+    const iphonePreset: BenchmarkPreset = {
+      id: 'real_iphone_60fps_46url',
+      label: 'Real iPhone 60fps 46B URL (15° proj tilt, dynamic AWB, 50Hz flicker, 4:2:0, jitter)',
+      fps: 60,
+      maxSeconds: 14,
+      frameJitterMs: 2.5,
+      params: {
+        rotationDeg: 352,
+        tiltDeg: 15,
+        tiltAxisDeg: 30,
+        projectiveTilt: true,
+        focalRatio: 3.0,
+        rollingShutterMs: 10,
+        exposureMs: 16.7,
+        particleSand: true,
+        coverageFloor: 0.75,
+        blurSigmaPx: 0.7,
+        tremorPx: 2.5,
+        rollDriftDegPerSec: 1.5,
+        noiseSigma: 5.5,
+        shotNoiseScale: 0.6,
+        awbDriftAmp: 0.25,
+        flickerAmp: 0.04,
+        chromaSubsample420: true,
+        theme: 'light',
+      },
+    };
+
+    const run = await runSingleTrial(iphonePreset, url46, 20270102, 211);
+    console.log(
+      `[real_iphone_60fps_46url] decoded=${run.decoded} ttfd=${run.ttfdSec.toFixed(2)}s lock=${run.pilotLockSec.toFixed(2)}s ber=${(run.rawZoneBer * 100).toFixed(1)}% snr=${run.meanPilotSnr.toFixed(2)}`
+    );
+    expect(run.decoded).toBe(true);
+    expect(run.ttfdSec).toBeLessThan(10.0);
+  }, 45000);
 });

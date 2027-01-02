@@ -52,6 +52,7 @@ export class CameraScannerController {
   private worker: Worker | null = null;
   private gpuUnwarper: GpuPolarUnwarper | null = null;
   private lastValidEllipse: OrbEllipse | null = null;
+  private lastPilotLocked = false;
   private polarFrameCounter = 0;
   private lastPresentedFrames = -1;
   private rvfcId: number | null = null;
@@ -148,6 +149,7 @@ export class CameraScannerController {
         this.busy = false;
         if (ev.data.type === 'telemetry') {
           const tel = ev.data.telemetry;
+          this.lastPilotLocked = tel.pilotLocked;
           if (tel.ellipse.valid) {
             this.lastValidEllipse = tel.ellipse;
           } else {
@@ -243,6 +245,7 @@ export class CameraScannerController {
 
   private resetCounters(): void {
     this.lastValidEllipse = null;
+    this.lastPilotLocked = false;
     this.polarFrameCounter = 0;
     this.lastPresentedFrames = -1;
     this.diagWindowStart = 0;
@@ -339,7 +342,8 @@ export class CameraScannerController {
 
     if (!this.completed && !this.busy && this.video.readyState >= 2 && this.video.videoWidth > 0) {
       const hasGpuAndEllipse = this.gpuUnwarper !== null && this.lastValidEllipse !== null;
-      const isGeomSyncTick = this.polarFrameCounter % 10 === 0;
+      const geomSyncInterval = this.lastPilotLocked ? 10 : 5;
+      const isGeomSyncTick = this.polarFrameCounter % geomSyncInterval === 0;
       this.polarFrameCounter++;
 
       if (hasGpuAndEllipse) {

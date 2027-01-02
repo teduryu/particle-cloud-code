@@ -1,3 +1,4 @@
+import { GeometryKalmanTracker } from '../src/decoder/tracker.ts';
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_SLOT_DURATION_MS, FAST_60FPS_SLOT_DURATION_MS } from '../src/core/modem.ts';
 import { encodeMessage } from '../src/core/protocol.ts';
@@ -354,5 +355,37 @@ describe('Phase 1 Synthetic Optical Channel Loopback', () => {
     expect(lockedFrame).toBeLessThan(15);
     expect(Math.abs(finalRotDeg - 25)).toBeLessThan(5);
     expect(decodedText).toBe(target);
+  });
+
+  it('requires 2 consistent Stage-B detections to lock projK and self-heals on sustained low SNR', () => {
+    const tracker = new GeometryKalmanTracker();
+    tracker.update(
+      {
+        valid: true,
+        cx: 64,
+        cy: 64,
+        a: 44,
+        b: 40.8,
+        phi: 0.5,
+        aspectRatio: 40.8 / 44,
+        tiltWarning: false,
+        inkStrength: 5.0,
+      },
+      100
+    );
+
+    // First Stage-B detection should NOT lock confidence >= 0.5 immediately
+    tracker.updateProjK(0, -0.10, 2.6);
+    expect(tracker.getProjKConfidence()).toBeLessThan(0.5);
+
+    // Second consistent detection locks projKConfidence = 1.0
+    const lockedK = tracker.updateProjK(-0.05, -0.05, 2.6);
+    expect(tracker.getProjKConfidence()).toBe(1.0);
+    expect(Math.abs(lockedK)).toBeLessThanOrEqual(0.16);
+
+    // Sustained low SNR (< 1.85 for 4 slots) must relax projKConfidence < 0.5 and damp projK
+    for (let i = 0; i < 4; i++) tracker.noteSlotSnr(1.60);
+    expect(tracker.getProjKConfidence()).toBeLessThan(0.5);
+    expect(Math.abs(tracker.getProjK())).toBeLessThan(Math.abs(lockedK));
   });
 });
