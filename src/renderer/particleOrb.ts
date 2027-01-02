@@ -27,7 +27,7 @@ import { TOTAL_ZONES } from '../core/zones.ts';
  * - Pass 4 (Linear-Light Beer-Lambert Optical Composite, sRGB drawingBufferColorSpace):
  *   Recovers unclamped modulation t = R / (R + G) and maps optical thickness D in linear light
  *   onto audited iso-luminant Apple Sky-Blue (#83AEFC <-> #2BB9FB, ΔY = +0.0005, 99.8% Bayer R+2G)
- *   -> Cobalt-Blue (#607EF3 <-> #008AF3, +112.1% Δ(R-G) vs v4.2, 100.0% Bayer R+2G).
+ *   -> Cobalt-Blue (#6081F3 <-> #008AF3, ΔL*=-0.010, ΔY=-0.0001, +98.0% Δ(R-G) vs v4.2, 100.0% Bayer R+2G).
  */
 
 export interface OrbRenderOptions {
@@ -57,7 +57,8 @@ uniform float uDpr;
 uniform float uCanvasSize;
 uniform float uChromaDepth;
 uniform float uReducedMotion;
-uniform float uDensityScale; // 1.0 for RGBA16F, 0.25 for scaled RGBA8 fallback
+uniform float uDensityScale; // 1.0 for RGBA16F, 0.22 for scaled RGBA8 fallback
+uniform float uMaxPointSize;
 uniform float uZoneMod[28];
 
 out float vModT;
@@ -144,8 +145,8 @@ void main() {
   float streamLag = aLife.w;
   float isFilament = aStyle.w;
 
-  // Filaments share a stream clock with per-particle lag to form silky caustic sand ribbons
-  float effTime = max(0.0, uTime - streamLag * 0.42);
+  // Filaments share a stream clock with per-particle lag (uTime has +12.0s positive offset)
+  float effTime = uTime - streamLag * 0.42;
   float age = fract(effTime / cycleSec + phaseOffset);
   float lifeAlpha = motionScale > 0.5 ? sin(age * PI) : 1.0;
   float dt = ((age - 0.5) * cycleSec - streamLag * 0.52) * motionScale * flowMul;
@@ -205,7 +206,7 @@ void main() {
   // Depth-of-field bokeh: front grains stay crisp micro-sand; back grains soften slightly
   // Clamped strictly within +/-15% of radial zone width to prevent cross-zone optical bleed
   float dofBoost = mix(1.22, 0.92, frontness);
-  float maxSpritePx = max(3.0, (uCanvasSize / 320.0) * uDpr * 3.4);
+  float maxSpritePx = min(uMaxPointSize, max(3.0, (uCanvasSize / 320.0) * uDpr * 3.4));
   float sizePx = aStyle.x * (uCanvasSize / 320.0) * uDpr * dofBoost;
   gl_PointSize = clamp(sizePx, 1.0, maxSpritePx);
 }
@@ -255,11 +256,12 @@ precision highp float;
 in vec2 vUv;
 uniform highp sampler2D uSourceTex;
 uniform vec2 uTexelStep;       // (1/w, 0) for H-pass, (0, 1/h) for V-pass
+uniform vec2 uFullTexel;       // (1/fboW, 1/fboH) for 4-tap box pre-filter on H-extract pass
 uniform float uIsExtractPass;  // 1.0 on H-pass (reads RGBA16F accum), 0.0 on V-pass (reads bloom ping)
 uniform float uInvDensityScale;
 out vec4 fragColor;
 
-// 9-tap separable Gaussian kernel (sigma_q ≈ 1.8 px @ 1/4-res)
+// 9-tap separable Gaussian kernel (effective sigma_q ≈ 1.7 px @ 1/4-res)
 const float W0 = 0.227027;
 const float W1 = 0.194595;
 const float W2 = 0.121622;
@@ -267,15 +269,22 @@ const float W3 = 0.054054;
 const float W4 = 0.016216;
 
 vec2 sampleScalar(vec2 uv) {
-  vec4 s = texture(uSourceTex, uv);
   if (uIsExtractPass > 0.5) {
+    // 4-tap 2x2 bilinear box pre-filter across full-res 4x4 footprint to prevent thin-filament aliasing
+    vec2 o = uFullTexel;
+    vec4 s = 0.25 * (
+      texture(uSourceTex, uv + vec2(-o.x, -o.y)) +
+      texture(uSourceTex, uv + vec2( o.x, -o.y)) +
+      texture(uSourceTex, uv + vec2(-o.x,  o.y)) +
+      texture(uSourceTex, uv + vec2( o.x,  o.y))
+    );
     // Extract ONLY scalar thickness D and glint energy — never R/G chrominance!
     float D = s.a * uInvDensityScale;
     float glint = s.b * uInvDensityScale;
     float halo = 1.0 - exp(-2.4 * D);
     return vec2(halo, clamp(glint * 0.65, 0.0, 1.0));
   }
-  return s.rg;
+  return texture(uSourceTex, uv).rg;
 }
 
 void main() {
@@ -298,13 +307,14 @@ uniform highp sampler2D uBloomTex;
 uniform float uIsDark;
 uniform float uLumAssist;
 uniform float uInvDensityScale;
+uniform float uBloomReady;
 out vec4 fragColor;
 
-// Audited v5.0 MID iso-luminant pair (#83AEFC <-> #2BB9FB, ΔL*=+0.03, ΔY=+0.0005, 99.8% Bayer R+2G)
+// Audited v5.0 MID iso-luminant pair (#83AEFC <-> #2BB9FB, ΔL*=+0.035, ΔY=+0.0005, 99.8% Bayer R+2G)
 const vec3 MID_BLUE_1_SRGB  = vec3(${COLOR_BLUE_RGB[0].toFixed(5)}, ${COLOR_BLUE_RGB[1].toFixed(5)}, ${COLOR_BLUE_RGB[2].toFixed(5)});
 const vec3 MID_BLUE_2_SRGB  = vec3(${COLOR_CYAN_RGB[0].toFixed(5)}, ${COLOR_CYAN_RGB[1].toFixed(5)}, ${COLOR_CYAN_RGB[2].toFixed(5)});
 
-// Audited v5.0 DEEP iso-luminant pair (#607EF3 <-> #008AF3, +112.1% Δ(R-G) vs v4.2, 100.0% Bayer R+2G)
+// Audited v5.0 DEEP iso-luminant pair (#6081F3 <-> #008AF3, ΔL*=-0.010, ΔY=-0.0001, +98.0% Δ(R-G) vs v4.2, 100.0% Bayer R+2G)
 const vec3 DEEP_BLUE_1_SRGB = vec3(${COLOR_DEEP_BLUE_RGB[0].toFixed(5)}, ${COLOR_DEEP_BLUE_RGB[1].toFixed(5)}, ${COLOR_DEEP_BLUE_RGB[2].toFixed(5)});
 const vec3 DEEP_BLUE_2_SRGB = vec3(${COLOR_DEEP_CYAN_RGB[0].toFixed(5)}, ${COLOR_DEEP_CYAN_RGB[1].toFixed(5)}, ${COLOR_DEEP_CYAN_RGB[2].toFixed(5)});
 
@@ -326,7 +336,7 @@ vec3 linearToSrgb(vec3 l) {
 
 void main() {
   vec4 acc = texture(uAccumTex, vUv) * uInvDensityScale;
-  vec2 bloom = texture(uBloomTex, vUv).rg;
+  vec2 bloom = uBloomReady > 0.5 ? texture(uBloomTex, vUv).rg : vec2(0.0);
   float D = acc.a;
 
   vec3 mid1Lin  = srgbToLinear(MID_BLUE_1_SRGB);
@@ -334,7 +344,7 @@ void main() {
   vec3 deep1Lin = srgbToLinear(DEEP_BLUE_1_SRGB);
   vec3 deep2Lin = srgbToLinear(DEEP_BLUE_2_SRGB);
 
-  if (D < 0.002 && bloom.x < 0.002) {
+  if (D < 0.002 && bloom.x < 0.002 && bloom.y < 0.002) {
     fragColor = uIsDark > 0.5 ? vec4(0.0, 0.0, 0.0, 1.0) : vec4(1.0, 1.0, 1.0, 1.0);
     return;
   }
@@ -361,11 +371,12 @@ void main() {
     sandCol = mix(sandCol, vec3(0.58, 0.86, 1.0), glint * 0.28 * (1.0 - 0.45 * rich));
     sandCol *= (1.0 + modSigned * uLumAssist);
 
-    // Luminance-only outer/inner atmospheric halo (zero chromatic ISI)
+    // Luminance-only atmospheric halo (tightened interior mask preserves DEEP ridge chroma)
     vec3 haloLin = NEUTRAL_HALO_LIN * (bloom.x * 0.14 + bloom.y * 0.18);
-    vec3 rawLin = sandCol * cov + haloLin * (1.0 - cov * 0.55);
-    // Reinhard soft-knee shoulder preserves electric cyan highlights without clipping
-    colLin = rawLin / (1.0 + rawLin * 0.22);
+    vec3 rawLin = sandCol * cov + haloLin * (1.0 - cov * 0.85);
+    // Luminance-based Reinhard soft-knee preserves exact R:G:B chromaticity & iso-luminance
+    float Y = dot(rawLin, vec3(0.2126, 0.7152, 0.0722));
+    colLin = rawLin / (1.0 + Y * 0.22);
   } else {
     // Light mode (#FFFFFF): airy translucent ice-blue mist + crisp deep-cobalt caustic sand crests
     vec3 midCol  = mix(mid2Lin, mid1Lin, t);
@@ -402,12 +413,23 @@ function createProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string)
   const vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc);
   const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc);
   const program = gl.createProgram();
-  if (!program) throw new Error('Failed to create WebGL program');
+  if (!program) {
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    throw new Error('Failed to create WebGL program');
+  }
   gl.attachShader(program, vs);
   gl.attachShader(program, fs);
   gl.linkProgram(program);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-    throw new Error(`Program link error: ${gl.getProgramInfoLog(program)}`);
+  const ok = gl.getProgramParameter(program, gl.LINK_STATUS);
+  const info = ok ? null : gl.getProgramInfoLog(program);
+  gl.detachShader(program, vs);
+  gl.detachShader(program, fs);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+  if (!ok) {
+    gl.deleteProgram(program);
+    throw new Error(`Program link error: ${info}`);
   }
   return program;
 }
@@ -425,47 +447,54 @@ function mulberry32(seed: number): () => number {
 export class ParticleOrbRenderer {
   private canvas: HTMLCanvasElement;
   private gl: WebGL2RenderingContext;
-  private accumProgram: WebGLProgram;
-  private bloomProgram: WebGLProgram;
-  private compositeProgram: WebGLProgram;
-  private vao: WebGLVertexArrayObject;
-  private quadVao: WebGLVertexArrayObject;
+  private accumProgram!: WebGLProgram;
+  private bloomProgram!: WebGLProgram;
+  private compositeProgram!: WebGLProgram;
+  private vao!: WebGLVertexArrayObject;
+  private quadVao!: WebGLVertexArrayObject;
+  private buffers: WebGLBuffer[] = [];
 
-  private fbo: WebGLFramebuffer;
-  private fboTex: WebGLTexture;
-  private bloomFboA: WebGLFramebuffer;
-  private bloomTexA: WebGLTexture;
-  private bloomFboB: WebGLFramebuffer;
-  private bloomTexB: WebGLTexture;
+  private fbo!: WebGLFramebuffer;
+  private fboTex!: WebGLTexture;
+  private bloomFboA!: WebGLFramebuffer;
+  private bloomTexA!: WebGLTexture;
+  private bloomFboB!: WebGLFramebuffer;
+  private bloomTexB!: WebGLTexture;
 
   private fboWidth = 0;
   private fboHeight = 0;
   private bloomWidth = 0;
   private bloomHeight = 0;
   private useHalfFloatFbo = false;
+  private bloomReady = false;
   private densityScale = 1.0;
+  private maxPointSize = 64.0;
+  private loggedFallbackWarn = false;
 
-  private accumUniforms: {
+  private accumUniforms!: {
     uTime: WebGLUniformLocation | null;
     uDpr: WebGLUniformLocation | null;
     uCanvasSize: WebGLUniformLocation | null;
     uChromaDepth: WebGLUniformLocation | null;
     uReducedMotion: WebGLUniformLocation | null;
     uDensityScale: WebGLUniformLocation | null;
+    uMaxPointSize: WebGLUniformLocation | null;
     uZoneMod: WebGLUniformLocation | null;
   };
-  private bloomUniforms: {
+  private bloomUniforms!: {
     uSourceTex: WebGLUniformLocation | null;
     uTexelStep: WebGLUniformLocation | null;
+    uFullTexel: WebGLUniformLocation | null;
     uIsExtractPass: WebGLUniformLocation | null;
     uInvDensityScale: WebGLUniformLocation | null;
   };
-  private compositeUniforms: {
+  private compositeUniforms!: {
     uAccumTex: WebGLUniformLocation | null;
     uBloomTex: WebGLUniformLocation | null;
     uIsDark: WebGLUniformLocation | null;
     uLumAssist: WebGLUniformLocation | null;
     uInvDensityScale: WebGLUniformLocation | null;
+    uBloomReady: WebGLUniformLocation | null;
   };
 
   private message: EncodedMessage | null = null;
@@ -473,6 +502,14 @@ export class ParticleOrbRenderer {
   private zoneMod = new Float32Array(TOTAL_ZONES);
   private rafId: number | null = null;
   private startTimeMs = 0;
+  private contextLost = false;
+  private wasRunningBeforeLoss = false;
+  private lastOnFrame?: (nowMs: number) => void;
+  private resizeObserver: ResizeObserver | null = null;
+  private needsResize = true;
+  private onContextLostBound: (ev: Event) => void;
+  private onContextRestoredBound: () => void;
+  private onWindowResizeBound: () => void;
 
   constructor(canvas: HTMLCanvasElement, options: Partial<OrbRenderOptions> = {}) {
     this.canvas = canvas;
@@ -493,12 +530,6 @@ export class ParticleOrbRenderer {
       (gl as WebGL2RenderingContext & { drawingBufferColorSpace: string }).drawingBufferColorSpace = 'srgb';
     }
 
-    // Probe RGBA16F render target support (EXT_color_buffer_float on iOS 15+ or EXT_color_buffer_half_float).
-    // Note: Do NOT gate RGBA16F blending on EXT_float_blend (EXT_float_blend applies to RGBA32F only).
-    this.useHalfFloatFbo = Boolean(
-      gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float')
-    );
-
     this.options = {
       theme: options.theme ?? 'light',
       chromaDepth: options.chromaDepth ?? 1.0,
@@ -506,6 +537,52 @@ export class ParticleOrbRenderer {
       slotDurationMs: options.slotDurationMs ?? DEFAULT_SLOT_DURATION_MS,
       reducedMotion: options.reducedMotion ?? false,
     };
+
+    this.onContextLostBound = (ev: Event) => {
+      ev.preventDefault();
+      this.contextLost = true;
+      this.wasRunningBeforeLoss = this.rafId !== null;
+      this.stop();
+    };
+    this.onContextRestoredBound = () => {
+      this.contextLost = false;
+      this.fboWidth = 0;
+      this.fboHeight = 0;
+      this.initGpuResources();
+      this.needsResize = true;
+      this.resize();
+      if (this.wasRunningBeforeLoss) {
+        this.start(this.lastOnFrame);
+      }
+    };
+    this.onWindowResizeBound = () => {
+      this.needsResize = true;
+    };
+
+    this.canvas.addEventListener('webglcontextlost', this.onContextLostBound, false);
+    this.canvas.addEventListener('webglcontextrestored', this.onContextRestoredBound, false);
+    window.addEventListener('resize', this.onWindowResizeBound, { passive: true });
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => {
+        this.needsResize = true;
+      });
+      this.resizeObserver.observe(this.canvas);
+    }
+
+    this.initGpuResources();
+    this.resize();
+  }
+
+  private initGpuResources(): void {
+    const gl = this.gl;
+    // Probe RGBA16F render target support (EXT_color_buffer_float on iOS 15+ or EXT_color_buffer_half_float).
+    // Note: Do NOT gate RGBA16F blending on EXT_float_blend (EXT_float_blend applies to RGBA32F only).
+    this.useHalfFloatFbo = Boolean(
+      gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float')
+    );
+
+    const ptRange = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE) as Float32Array | null;
+    this.maxPointSize = ptRange && ptRange.length >= 2 && ptRange[1] >= 4 ? ptRange[1] : 64.0;
 
     this.accumProgram = createProgram(gl, ACCUM_VERTEX_SHADER_SRC, ACCUM_FRAGMENT_SHADER_SRC);
     this.bloomProgram = createProgram(gl, FULLSCREEN_VERTEX_SHADER_SRC, BLOOM_EXTRACT_BLUR_FS_SRC);
@@ -522,11 +599,13 @@ export class ParticleOrbRenderer {
       uChromaDepth: gl.getUniformLocation(this.accumProgram, 'uChromaDepth'),
       uReducedMotion: gl.getUniformLocation(this.accumProgram, 'uReducedMotion'),
       uDensityScale: gl.getUniformLocation(this.accumProgram, 'uDensityScale'),
+      uMaxPointSize: gl.getUniformLocation(this.accumProgram, 'uMaxPointSize'),
       uZoneMod: gl.getUniformLocation(this.accumProgram, 'uZoneMod'),
     };
     this.bloomUniforms = {
       uSourceTex: gl.getUniformLocation(this.bloomProgram, 'uSourceTex'),
       uTexelStep: gl.getUniformLocation(this.bloomProgram, 'uTexelStep'),
+      uFullTexel: gl.getUniformLocation(this.bloomProgram, 'uFullTexel'),
       uIsExtractPass: gl.getUniformLocation(this.bloomProgram, 'uIsExtractPass'),
       uInvDensityScale: gl.getUniformLocation(this.bloomProgram, 'uInvDensityScale'),
     };
@@ -536,6 +615,7 @@ export class ParticleOrbRenderer {
       uIsDark: gl.getUniformLocation(this.compositeProgram, 'uIsDark'),
       uLumAssist: gl.getUniformLocation(this.compositeProgram, 'uLumAssist'),
       uInvDensityScale: gl.getUniformLocation(this.compositeProgram, 'uInvDensityScale'),
+      uBloomReady: gl.getUniformLocation(this.compositeProgram, 'uBloomReady'),
     };
 
     const fbo = gl.createFramebuffer();
@@ -556,8 +636,8 @@ export class ParticleOrbRenderer {
     this.bloomTexB = bloomTexB;
     this.quadVao = quadVao;
 
+    this.buffers = [];
     this.vao = this.createGeometry();
-    this.resize();
   }
 
   private allocateBloomTarget(
@@ -565,7 +645,7 @@ export class ParticleOrbRenderer {
     tex: WebGLTexture,
     width: number,
     height: number
-  ): void {
+  ): boolean {
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
@@ -575,6 +655,7 @@ export class ParticleOrbRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    return gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
   }
 
   private allocateFbo(width: number, height: number): void {
@@ -601,19 +682,27 @@ export class ParticleOrbRenderer {
     if (floatReady) {
       this.densityScale = 1.0;
     } else {
-      // Fallback: 0.25x-scaled RGBA8 (prevents filament core saturation up to D = 4.0)
+      // Degraded compatibility fallback: 0.22x-scaled RGBA8 (headroom up to D = 4.55)
       this.useHalfFloatFbo = false;
-      this.densityScale = 0.25;
+      this.densityScale = 0.22;
+      if (!this.loggedFallbackWarn) {
+        this.loggedFallbackWarn = true;
+        console.warn('[ParticleOrbRenderer] RGBA16F FBO unavailable; falling back to 0.22x-scaled RGBA8.');
+      }
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.fboTex, 0);
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+        console.error('[ParticleOrbRenderer] Fallback RGBA8 FBO incomplete.');
+      }
     }
 
-    // 2. 1/4-res luminance-only bloom ping-pong FBOs
+    // 2. 1/4-res luminance-only bloom ping-pong FBOs (verified for completeness)
     this.bloomWidth = Math.max(32, Math.round(width * 0.25));
     this.bloomHeight = Math.max(32, Math.round(height * 0.25));
-    this.allocateBloomTarget(this.bloomFboA, this.bloomTexA, this.bloomWidth, this.bloomHeight);
-    this.allocateBloomTarget(this.bloomFboB, this.bloomTexB, this.bloomWidth, this.bloomHeight);
+    const okA = this.allocateBloomTarget(this.bloomFboA, this.bloomTexA, this.bloomWidth, this.bloomHeight);
+    const okB = this.allocateBloomTarget(this.bloomFboB, this.bloomTexB, this.bloomWidth, this.bloomHeight);
+    this.bloomReady = okA && okB;
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.bindTexture(gl.TEXTURE_2D, null);
@@ -716,6 +805,8 @@ export class ParticleOrbRenderer {
       const loc = gl.getAttribLocation(this.accumProgram, name);
       if (loc < 0) return;
       const buf = gl.createBuffer();
+      if (!buf) throw new Error('Failed to create VBO');
+      this.buffers.push(buf);
       gl.bindBuffer(gl.ARRAY_BUFFER, buf);
       gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
       gl.enableVertexAttribArray(loc);
@@ -731,6 +822,7 @@ export class ParticleOrbRenderer {
   }
 
   resize(): void {
+    if (this.contextLost) return;
     const dpr = Math.min(2.0, window.devicePixelRatio || 1);
     const rect = this.canvas.getBoundingClientRect();
     const cssSize = Math.max(160, Math.round(rect.width || 340));
@@ -741,6 +833,7 @@ export class ParticleOrbRenderer {
     }
     this.allocateFbo(pxSize, pxSize);
     this.gl.viewport(0, 0, pxSize, pxSize);
+    this.needsResize = false;
   }
 
   setMessage(msg: EncodedMessage | null): void {
@@ -769,6 +862,8 @@ export class ParticleOrbRenderer {
   }
 
   renderAt(timeMs: number): void {
+    if (this.contextLost) return;
+    if (this.needsResize) this.resize();
     const gl = this.gl;
     if (this.message && this.message.slots.length > 0) {
       const slotMs = this.options.slotDurationMs;
@@ -801,38 +896,44 @@ export class ParticleOrbRenderer {
     gl.useProgram(this.accumProgram);
     gl.bindVertexArray(this.vao);
 
-    gl.uniform1f(this.accumUniforms.uTime, (timeMs - this.startTimeMs) * 0.001);
+    // Wrap time every 24h to preserve float32 trig precision on kiosk displays; +12s prevents startup tail pin
+    const elapsedSec = (((timeMs - this.startTimeMs) * 0.001) % 86400 + 86400) % 86400 + 12.0;
+    gl.uniform1f(this.accumUniforms.uTime, elapsedSec);
     gl.uniform1f(this.accumUniforms.uDpr, dpr);
     gl.uniform1f(this.accumUniforms.uCanvasSize, cssSize);
     gl.uniform1f(this.accumUniforms.uChromaDepth, this.options.chromaDepth);
     gl.uniform1f(this.accumUniforms.uReducedMotion, this.options.reducedMotion ? 1.0 : 0.0);
     gl.uniform1f(this.accumUniforms.uDensityScale, this.densityScale);
+    gl.uniform1f(this.accumUniforms.uMaxPointSize, this.maxPointSize);
     gl.uniform1fv(this.accumUniforms.uZoneMod, this.zoneMod);
 
     gl.drawArrays(gl.POINTS, 0, TOTAL_PARTICLES);
 
-    // --- Pass 2: 1/4-res Luminance-Only Horizontal Bloom ---
     gl.disable(gl.BLEND);
     gl.bindVertexArray(this.quadVao);
-    gl.useProgram(this.bloomProgram);
 
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFboA);
-    gl.viewport(0, 0, this.bloomWidth, this.bloomHeight);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.fboTex);
-    gl.uniform1i(this.bloomUniforms.uSourceTex, 0);
-    gl.uniform2f(this.bloomUniforms.uTexelStep, 1.0 / this.bloomWidth, 0.0);
-    gl.uniform1f(this.bloomUniforms.uIsExtractPass, 1.0);
-    gl.uniform1f(this.bloomUniforms.uInvDensityScale, invDensityScale);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (this.bloomReady) {
+      // --- Pass 2: 1/4-res Luminance-Only Horizontal Bloom (with 2x2 box pre-filter) ---
+      gl.useProgram(this.bloomProgram);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFboA);
+      gl.viewport(0, 0, this.bloomWidth, this.bloomHeight);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.fboTex);
+      gl.uniform1i(this.bloomUniforms.uSourceTex, 0);
+      gl.uniform2f(this.bloomUniforms.uTexelStep, 1.0 / this.bloomWidth, 0.0);
+      gl.uniform2f(this.bloomUniforms.uFullTexel, 1.0 / this.fboWidth, 1.0 / this.fboHeight);
+      gl.uniform1f(this.bloomUniforms.uIsExtractPass, 1.0);
+      gl.uniform1f(this.bloomUniforms.uInvDensityScale, invDensityScale);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-    // --- Pass 3: 1/4-res Luminance-Only Vertical Bloom ---
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFboB);
-    gl.viewport(0, 0, this.bloomWidth, this.bloomHeight);
-    gl.bindTexture(gl.TEXTURE_2D, this.bloomTexA);
-    gl.uniform2f(this.bloomUniforms.uTexelStep, 0.0, 1.0 / this.bloomHeight);
-    gl.uniform1f(this.bloomUniforms.uIsExtractPass, 0.0);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+      // --- Pass 3: 1/4-res Luminance-Only Vertical Bloom ---
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFboB);
+      gl.viewport(0, 0, this.bloomWidth, this.bloomHeight);
+      gl.bindTexture(gl.TEXTURE_2D, this.bloomTexA);
+      gl.uniform2f(this.bloomUniforms.uTexelStep, 0.0, 1.0 / this.bloomHeight);
+      gl.uniform1f(this.bloomUniforms.uIsExtractPass, 0.0);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
 
     // --- Pass 4: Linear-Light Beer-Lambert Composite + Zero-ISI Halo to Screen ---
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -850,6 +951,7 @@ export class ParticleOrbRenderer {
     gl.uniform1f(this.compositeUniforms.uIsDark, isDark ? 1.0 : 0.0);
     gl.uniform1f(this.compositeUniforms.uLumAssist, this.options.lumAssist);
     gl.uniform1f(this.compositeUniforms.uInvDensityScale, invDensityScale);
+    gl.uniform1f(this.compositeUniforms.uBloomReady, this.bloomReady ? 1.0 : 0.0);
 
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
@@ -861,10 +963,12 @@ export class ParticleOrbRenderer {
   }
 
   start(onFrame?: (nowMs: number) => void): void {
-    if (this.rafId !== null) return;
-    this.startTimeMs = performance.now();
+    this.lastOnFrame = onFrame;
+    if (this.rafId !== null || this.contextLost) return;
+    if (this.startTimeMs === 0) {
+      this.startTimeMs = performance.now();
+    }
     const tick = (now: number) => {
-      this.resize();
       this.renderAt(now);
       if (onFrame) onFrame(now);
       this.rafId = requestAnimationFrame(tick);
@@ -876,6 +980,32 @@ export class ParticleOrbRenderer {
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
+    }
+  }
+
+  destroy(): void {
+    this.stop();
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.canvas.removeEventListener('webglcontextlost', this.onContextLostBound);
+    this.canvas.removeEventListener('webglcontextrestored', this.onContextRestoredBound);
+    window.removeEventListener('resize', this.onWindowResizeBound);
+
+    const gl = this.gl;
+    if (!gl.isContextLost()) {
+      for (const buf of this.buffers) gl.deleteBuffer(buf);
+      this.buffers = [];
+      gl.deleteVertexArray(this.vao);
+      gl.deleteVertexArray(this.quadVao);
+      gl.deleteTexture(this.fboTex);
+      gl.deleteTexture(this.bloomTexA);
+      gl.deleteTexture(this.bloomTexB);
+      gl.deleteFramebuffer(this.fbo);
+      gl.deleteFramebuffer(this.bloomFboA);
+      gl.deleteFramebuffer(this.bloomFboB);
+      gl.deleteProgram(this.accumProgram);
+      gl.deleteProgram(this.bloomProgram);
+      gl.deleteProgram(this.compositeProgram);
     }
   }
 }

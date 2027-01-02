@@ -6,11 +6,11 @@ import { DATA_ZONE_LIST, PILOT_ZONE_LIST, TOTAL_ZONES } from './zones.ts';
  * Audited linear-light iso-luminant Apple Quick Start color pairs (strictly in sRGB gamut,
  * maximizing RGGB Bayer R+2G photodiode energy while maintaining zero luminance flicker):
  * - MID (sparse/base mist):
- *   State +1: #83AEFC -> RGB(131, 174, 252), Y_lin = 0.4216
- *   State -1: #2BB9FB -> RGB( 43, 185, 251), Y_lin = 0.4221 (ΔY = +0.0005, ΔL* = +0.03, 99.8% Bayer R+2G)
+ *   State +1: #83AEFC -> RGB(131, 174, 252), Y_lin = 0.4213
+ *   State -1: #2BB9FB -> RGB( 43, 185, 251), Y_lin = 0.4218 (ΔY = +0.0005, ΔL* = +0.035, 99.8% Bayer R+2G)
  * - DEEP (caustic stacked cobalt ridges):
- *   State +1: #607EF3 -> RGB( 96, 126, 243)
- *   State -1: #008AF3 -> RGB(  0, 138, 243) (+112.1% linear Δ(R-G) vs v4.2, 100.0% Bayer R+2G)
+ *   State +1: #6081F3 -> RGB( 96, 129, 243), Y_lin = 0.2466
+ *   State -1: #008AF3 -> RGB(  0, 138, 243), Y_lin = 0.2465 (ΔY = -0.0001, ΔL* = -0.010, +98.0% linear Δ(R-G) vs v4.2, 100.0% Bayer R+2G)
  *
  * Smooth C^inf Raised-Sine Orthogonal Carriers (+19.5% RMS energy vs pure sine, tanh(2.2 * sin)):
  * - Slot duration: 200 ms (5.0 slots/sec -> 1.6 s/block)
@@ -20,14 +20,14 @@ import { DATA_ZONE_LIST, PILOT_ZONE_LIST, TOTAL_ZONES } from './zones.ts';
  */
 
 export const DEFAULT_SLOT_DURATION_MS = 200; // 5.0 slots/sec (2.5 Hz pilot / 5.0 Hz data -> 1.6 s/block)
-export const DEFAULT_RAMP_MS = 16.7;
+export const DEFAULT_RAMP_MS = 16.7; // Deprecated compatibility stub (carrier uses tanh-softened raised-sine)
 
-// Audited v5.0 MID pair (#83AEFC <-> #2BB9FB, ΔL* = +0.03, ΔY = +0.0005, 99.8% Bayer R+2G)
+// Audited v5.0 MID pair (#83AEFC <-> #2BB9FB, ΔL* = +0.035, ΔY = +0.0005, 99.8% Bayer R+2G)
 export const COLOR_BLUE_RGB = [0x83 / 255, 0xae / 255, 0xfc / 255] as const;
 export const COLOR_CYAN_RGB = [0x2b / 255, 0xb9 / 255, 0xfb / 255] as const;
 
-// Audited v5.0 DEEP pair (#607EF3 <-> #008AF3, +112.1% linear Δ(R-G) vs v4.2, 100.0% Bayer R+2G)
-export const COLOR_DEEP_BLUE_RGB = [0x60 / 255, 0x7e / 255, 0xf3 / 255] as const;
+// Audited v5.0 DEEP pair (#6081F3 <-> #008AF3, ΔL* = -0.010, ΔY = -0.0001, +98.0% linear Δ(R-G) vs v4.2, 100.0% Bayer R+2G)
+export const COLOR_DEEP_BLUE_RGB = [0x60 / 255, 0x81 / 255, 0xf3 / 255] as const;
 export const COLOR_DEEP_CYAN_RGB = [0x00 / 255, 0x8a / 255, 0xf3 / 255] as const;
 
 const TANH_GAIN = 2.2;

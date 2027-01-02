@@ -1,10 +1,11 @@
 import {
+  COLOR_BLUE_RGB,
+  COLOR_CYAN_RGB,
   COLOR_DEEP_BLUE_RGB,
   COLOR_DEEP_CYAN_RGB,
   computeZoneModulation,
   DEFAULT_RAMP_MS,
   DEFAULT_SLOT_DURATION_MS,
-  modulatedColorRgb,
 } from '../core/modem.ts';
 import { EncodedMessage } from '../core/protocol.ts';
 import { sampleZoneIndex, TOTAL_ZONES } from '../core/zones.ts';
@@ -330,7 +331,17 @@ function linearToSrgb(l: number): number {
   return LIN_TO_SRGB_LUT[(l * SRGB_LUT_SIZE + 0.5) | 0];
 }
 
-// Precomputed linear constants for v5.0 audited DEEP sand cores (synced with modem.ts)
+// Precomputed linear constants for v5.0 audited MID & DEEP cores (synced with modem.ts & particleOrb.ts Pass 4)
+const MID_PLUS_LIN: readonly [number, number, number] = [
+  srgbToLinear(COLOR_BLUE_RGB[0]),
+  srgbToLinear(COLOR_BLUE_RGB[1]),
+  srgbToLinear(COLOR_BLUE_RGB[2]),
+];
+const MID_MINUS_LIN: readonly [number, number, number] = [
+  srgbToLinear(COLOR_CYAN_RGB[0]),
+  srgbToLinear(COLOR_CYAN_RGB[1]),
+  srgbToLinear(COLOR_CYAN_RGB[2]),
+];
 const DEEP_PLUS_LIN: readonly [number, number, number] = [
   srgbToLinear(COLOR_DEEP_BLUE_RGB[0]),
   srgbToLinear(COLOR_DEEP_BLUE_RGB[1]),
@@ -598,10 +609,11 @@ export function synthesizeCameraFrame(
       if (dist <= 1.04) {
         const zIdx = sampleZoneIndex(u, v, rotRad, 0.0);
         const modVal = zIdx >= 0 ? zoneMod[zIdx] : 0;
-        const [crS, cgS, cbS] = modulatedColorRgb(modVal, p.chromaDepth, p.lumAssist);
-        const crL = srgbToLinear(crS);
-        const cgL = srgbToLinear(cgS);
-        const cbL = srgbToLinear(cbS);
+        const tMod = Math.max(0, Math.min(1, 0.5 + 0.5 * modVal * p.chromaDepth));
+        const lumMul = 1 + modVal * p.lumAssist;
+        const crL = (MID_MINUS_LIN[0] + (MID_PLUS_LIN[0] - MID_MINUS_LIN[0]) * tMod) * lumMul;
+        const cgL = (MID_MINUS_LIN[1] + (MID_PLUS_LIN[1] - MID_MINUS_LIN[1]) * tMod) * lumMul;
+        const cbL = (MID_MINUS_LIN[2] + (MID_PLUS_LIN[2] - MID_MINUS_LIN[2]) * tMod) * lumMul;
 
         if (p.particleSand) {
           const ang = Math.atan2(v, u);
@@ -620,10 +632,9 @@ export function synthesizeCameraFrame(
 
           // Linear-light Beer-Lambert blend of MID and DEEP
           const rich = Math.max(0, Math.min(1, (opticalDepth - 0.20) / 0.55));
-          const tMod = Math.max(0, Math.min(1, 0.5 + 0.5 * modVal * p.chromaDepth));
-          const dR = DEEP_MINUS_LIN[0] + (DEEP_PLUS_LIN[0] - DEEP_MINUS_LIN[0]) * tMod;
-          const dG = DEEP_MINUS_LIN[1] + (DEEP_PLUS_LIN[1] - DEEP_MINUS_LIN[1]) * tMod;
-          const dB = DEEP_MINUS_LIN[2] + (DEEP_PLUS_LIN[2] - DEEP_MINUS_LIN[2]) * tMod;
+          const dR = (DEEP_MINUS_LIN[0] + (DEEP_PLUS_LIN[0] - DEEP_MINUS_LIN[0]) * tMod) * lumMul;
+          const dG = (DEEP_MINUS_LIN[1] + (DEEP_PLUS_LIN[1] - DEEP_MINUS_LIN[1]) * tMod) * lumMul;
+          const dB = (DEEP_MINUS_LIN[2] + (DEEP_PLUS_LIN[2] - DEEP_MINUS_LIN[2]) * tMod) * lumMul;
 
           const sR = crL * (1 - rich * 0.55) + dR * (rich * 0.55);
           const sG = cgL * (1 - rich * 0.55) + dG * (rich * 0.55);

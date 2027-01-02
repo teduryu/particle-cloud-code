@@ -261,6 +261,7 @@ textarea:focus {
   display: flex;
   align-items: center;
   justify-content: center;
+  transition: box-shadow 0.35s ease, transform 0.35s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 #scan-video {
@@ -300,10 +301,6 @@ textarea:focus {
   stroke-dasharray: 641;
   stroke-dashoffset: 641;
   transition: stroke-dashoffset 0.22s ease, stroke 0.22s ease;
-}
-
-.viewfinder-wrap {
-  transition: box-shadow 0.35s ease, transform 0.35s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .viewfinder-wrap.locking {
@@ -348,8 +345,8 @@ textarea:focus {
   stroke-width: 4.5;
   stroke-linecap: round;
   stroke-linejoin: round;
-  stroke-dasharray: 44;
-  stroke-dashoffset: 44;
+  stroke-dasharray: 37;
+  stroke-dashoffset: 37;
   transition: stroke-dashoffset 0.38s cubic-bezier(0.22, 1, 0.36, 1) 0.08s;
 }
 
@@ -369,6 +366,12 @@ textarea:focus {
 @media (prefers-reduced-motion: reduce) {
   .viewfinder-wrap.locking {
     animation: none;
+  }
+  .viewfinder-wrap,
+  .viewfinder-check,
+  .check-mark,
+  .ring-progress {
+    transition: none;
   }
 }
 

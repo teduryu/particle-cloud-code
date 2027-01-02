@@ -25,6 +25,13 @@ tabButtons.forEach((btn) => {
     panels.forEach((p) => {
       p.classList.toggle('active', p.id === `panel-${target}`);
     });
+    if (orbRenderer) {
+      if (target === 'emit') {
+        startOrbRenderer();
+      } else {
+        orbRenderer.stop();
+      }
+    }
   });
 });
 
@@ -69,6 +76,15 @@ async function updateEncodedMessage() {
   }
 }
 
+function startOrbRenderer() {
+  orbRenderer?.start((nowMs) => {
+    const info = orbRenderer!.getCurrentSlotInfo(nowMs);
+    if (info.totalBlocks > 0) {
+      statCarousel.textContent = `Block ${info.blockIndex + 1} / ${info.totalBlocks}`;
+    }
+  });
+}
+
 try {
   orbRenderer = new ParticleOrbRenderer(orbCanvas, {
     theme: 'light',
@@ -78,12 +94,7 @@ try {
     reducedMotion: osReduced,
   });
 
-  orbRenderer.start((nowMs) => {
-    const info = orbRenderer!.getCurrentSlotInfo(nowMs);
-    if (info.totalBlocks > 0) {
-      statCarousel.textContent = `Block ${info.blockIndex + 1} / ${info.totalBlocks}`;
-    }
-  });
+  startOrbRenderer();
 } catch (err) {
   emitStage.innerHTML = `<p style="color:#ff3b30">WebGL2初期化に失敗しました: ${String(err)}</p>`;
 }
@@ -193,7 +204,7 @@ const scanVideo = document.getElementById('scan-video') as HTMLVideoElement;
 const scanOverlay = document.getElementById('scan-overlay') as HTMLCanvasElement;
 const scanOverlayCtx = scanOverlay.getContext('2d')!;
 const scanProgressArc = document.getElementById('scan-progress-arc') as unknown as SVGCircleElement;
-const scanHint = document.getElementById('scan-hint') as HTMLDivElement;
+const scanHint = document.getElementById('scan-hint') as HTMLParagraphElement;
 
 const btnStartScan = document.getElementById('btn-start-scan') as HTMLButtonElement;
 const btnStopScan = document.getElementById('btn-stop-scan') as HTMLButtonElement;
@@ -220,6 +231,7 @@ let scanStream: MediaStream | null = null;
 let scanWorker: Worker | null = null;
 let scanBusy = false;
 let scanActive = false;
+let scanCompleted = false;
 let lastDecodedText = '';
 
 function updateScanUi(tel: FrameTelemetry) {
@@ -257,6 +269,7 @@ function updateScanUi(tel: FrameTelemetry) {
   });
 
   if (tel.assembler.complete && tel.assembler.text !== null) {
+    scanCompleted = true;
     lastDecodedText = tel.assembler.text;
     viewfinderWrap.classList.remove('locking');
     viewfinderWrap.classList.add('done');
@@ -292,12 +305,17 @@ function updateScanUi(tel: FrameTelemetry) {
     scanStatusBadge.textContent = 'クラウド検出';
     scanStatusBadge.className = 'status-badge';
     scanHint.textContent = 'パイロット同期中...（距離 20〜30cm）';
+  } else {
+    viewfinderWrap.classList.remove('locking', 'done');
+    scanStatusBadge.textContent = 'スキャン中';
+    scanStatusBadge.className = 'status-badge';
+    scanHint.textContent = 'パターンを円の中に合わせてください（距離 20〜30cm）';
   }
 }
 
 function captureAndDispatchFrame(nowMs: number) {
   if (!scanActive || !scanWorker) return;
-  if (!scanBusy && scanVideo.readyState >= 2 && scanVideo.videoWidth > 0) {
+  if (!scanCompleted && !scanBusy && scanVideo.readyState >= 2 && scanVideo.videoWidth > 0) {
     const vw = scanVideo.videoWidth;
     const vh = scanVideo.videoHeight;
     const side = Math.min(vw, vh);
@@ -339,9 +357,13 @@ btnStartScan.addEventListener('click', async () => {
     await scanVideo.play();
 
     scanWorker?.terminate();
-    scanWorker = new Worker(new URL('./decoder/worker.ts', import.meta.url), { type: 'module' });
-    scanWorker.postMessage({ type: 'init', slotDurationMs: DEFAULT_SLOT_DURATION_MS });
-    scanWorker.onmessage = (ev: MessageEvent<{ type: string; telemetry: FrameTelemetry }>) => {
+    const worker = new Worker(new URL('./decoder/worker.ts', import.meta.url), { type: 'module' });
+    scanWorker = worker;
+    scanBusy = false;
+    scanCompleted = false;
+    worker.postMessage({ type: 'init', slotDurationMs: DEFAULT_SLOT_DURATION_MS });
+    worker.onmessage = (ev: MessageEvent<{ type: string; telemetry: FrameTelemetry }>) => {
+      if (worker !== scanWorker) return;
       scanBusy = false;
       if (ev.data.type === 'telemetry') {
         updateScanUi(ev.data.telemetry);
@@ -360,6 +382,8 @@ btnStartScan.addEventListener('click', async () => {
 
 function stopCamera() {
   scanActive = false;
+  scanBusy = false;
+  scanCompleted = false;
   scanStream?.getTracks().forEach((t) => t.stop());
   scanStream = null;
   scanVideo.srcObject = null;
@@ -375,10 +399,19 @@ function stopCamera() {
 btnStopScan.addEventListener('click', stopCamera);
 
 btnResetScan.addEventListener('click', () => {
+  scanCompleted = false;
+  lastDecodedText = '';
   scanWorker?.postMessage({ type: 'reset' });
   viewfinderWrap.classList.remove('locking', 'done');
+  scanOverlayCtx.clearRect(0, 0, scanOverlay.width, scanOverlay.height);
   scanProgressArc.style.strokeDashoffset = '641';
+  scanProgressArc.style.stroke = '#0a84ff';
   scanBlockPills.innerHTML = '';
+  telRot.textContent = '--°';
+  telSnr.textContent = '0.0';
+  telBlocks.textContent = '0 / 0';
+  telRs.textContent = '0 B';
+  scanHint.textContent = 'パターンを円の中に合わせてください（距離 20〜30cm）';
   scanOutput.textContent = 'ここに読み取ったテキストが表示されます';
   btnCopyResult.disabled = true;
   btnOpenUrl.classList.add('disabled');
