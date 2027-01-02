@@ -540,7 +540,12 @@ const MAX_SOFT_WINDOW_SLOTS = RS_PROFILE_STANDARD.slots; // 12
 
 export class CarouselAssembler {
   private slotRing: Uint8Array[] = [];
-  private softRing: Float32Array[] = [];
+  private readonly softRing: Float32Array[] = Array.from(
+    { length: MAX_SOFT_WINDOW_SLOTS },
+    () => new Float32Array(DATA_ZONES)
+  );
+  private softRingHead = 0;
+  private softRingCount = 0;
   private totalSlotsPushed = 0;
   private activeMsgId: number | null = null;
   private activeFlags: number | null = null;
@@ -561,7 +566,8 @@ export class CarouselAssembler {
 
   reset(): void {
     this.slotRing = [];
-    this.softRing = [];
+    this.softRingHead = 0;
+    this.softRingCount = 0;
     this.totalSlotsPushed = 0;
     this.activeMsgId = null;
     this.activeFlags = null;
@@ -629,10 +635,13 @@ export class CarouselAssembler {
     if (soft32.length !== DATA_ZONES) {
       return this.getStatus();
     }
-    this.softRing.push(new Float32Array(soft32));
+    const writeIdx = (this.softRingHead + this.softRingCount) % MAX_SOFT_WINDOW_SLOTS;
+    this.softRing[writeIdx].set(soft32);
     this.totalSlotsPushed++;
-    if (this.softRing.length > MAX_SOFT_WINDOW_SLOTS) {
-      this.softRing.shift();
+    if (this.softRingCount === MAX_SOFT_WINDOW_SLOTS) {
+      this.softRingHead = (this.softRingHead + 1) % MAX_SOFT_WINDOW_SLOTS;
+    } else {
+      this.softRingCount++;
     }
 
     const tryBoth =
@@ -647,11 +656,12 @@ export class CarouselAssembler {
 
     let anyDecoded = false;
     for (const prof of profilesToTry) {
-      if (this.softRing.length < prof.slots) continue;
-      const startOff = this.softRing.length - prof.slots;
+      if (this.softRingCount < prof.slots) continue;
+      const startOff = this.softRingCount - prof.slots;
       const winBuf = prof.n === RS_PROFILE_STANDARD.n ? this.windowSoft48 : this.windowSoft32;
       for (let i = 0; i < prof.slots; i++) {
-        winBuf.set(this.softRing[startOff + i], i * DATA_ZONES);
+        const ringIdx = (this.softRingHead + startOff + i) % MAX_SOFT_WINDOW_SLOTS;
+        winBuf.set(this.softRing[ringIdx], i * DATA_ZONES);
       }
       const ok = await this.tryDecodeSoftWindow(winBuf, prof, pilotLocked);
       if (ok) {
@@ -679,7 +689,13 @@ export class CarouselAssembler {
     const aligned = profile.n === RS_PROFILE_STANDARD.n ? this.alignedSoft48 : this.alignedSoft32;
     const S = profile.slots;
 
-    // 1. If cyclic shift is locked and pilot is locked, try Chase-7 on the SINGLE locked shift first
+    const canPrune =
+      this.activeProfile?.id === profile.id &&
+      this.lockedShiftPhase !== null &&
+      this.completedText === null &&
+      this.consecutiveMisses < 12;
+
+    // 1. If cyclic shift is locked, try Chase-7 + GMD on the single locked shift first
     let testedLockedShift = -1;
     if (this.activeProfile?.id === profile.id && this.lockedShiftPhase !== null) {
       const basePhase = (this.totalSlotsPushed - S) % S;
@@ -694,9 +710,28 @@ export class CarouselAssembler {
         await this.acceptBlock(decoded);
         return true;
       }
+
+      // When actively locked with recent decodes, probe only ±1 adjacent shifts (Chase-4, no GMD)
+      // to cover 1-slot slips while cutting 10Hz locked-slot RS decodes by ~59%.
+      if (canPrune) {
+        for (const delta of [-1, 1]) {
+          const shift = (lockedShift + delta + S) % S;
+          for (let i = 0; i < S; i++) {
+            const srcOff = ((shift + i) % S) * DATA_ZONES;
+            aligned.set(softWindow.subarray(srcOff, srcOff + DATA_ZONES), i * DATA_ZONES);
+          }
+          const adjDecoded = decodeSuperframeSoft(aligned, profile, 4, false);
+          if (adjDecoded) {
+            this.lockedShiftPhase = (((this.totalSlotsPushed - S + shift) % S) + S) % S;
+            await this.acceptBlock(adjDecoded);
+            return true;
+          }
+        }
+        return false;
+      }
     }
 
-    // 2. Fallback: Chase-4 across remaining cyclic shifts (GMD erasures enabled only when pilotLocked)
+    // 2. Fallback: Chase-4 across remaining cyclic shifts (unlocked, completed, or >=12 consecutive misses)
     for (let shift = 0; shift < S; shift++) {
       if (shift === testedLockedShift) continue;
       for (let i = 0; i < S; i++) {

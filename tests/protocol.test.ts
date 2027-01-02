@@ -250,4 +250,56 @@ describe('v5 Multi-Block Superframe Protocol, Diagonal Interleaving, Chase-6 & 3
     expect(status.totalBlocks).toBe(64);
     expect(status.receivedCount).toBe(2);
   });
+
+  it('pushSoftSlot recovers ±1 slot slips immediately while pruned and ≥2 slot slips after 12-miss fallback', async () => {
+    const toSoft32 = (slot4: Uint8Array): Float32Array => {
+      const out = new Float32Array(32);
+      for (let i = 0; i < 32; i++) {
+        out[i] = ((slot4[i >> 3] >> (7 - (i & 7))) & 1) ? 1.0 : -1.0;
+      }
+      return out;
+    };
+
+    const text = 'https://teduryu.github.io/particle-cloud-code/phase2-slip-check!';
+    const msg = await encodeMessage(text, 4, false, 'standard', false);
+    expect(msg.totalBlocks).toBe(3);
+    const S = msg.profile.slots;
+    const asm = new CarouselAssembler();
+    const noise = new Float32Array(32);
+    for (let i = 0; i < 32; i++) noise[i] = i % 2 === 0 ? 0.1 : -0.1;
+
+    // 1) Decode block 0 via pushSoftSlot (locks shiftPhase, consecutiveMisses resets to 0)
+    for (let i = 0; i < S; i++) {
+      await asm.pushSoftSlot(toSoft32(msg.superframes[0].slice(i * 4, (i + 1) * 4)), true);
+    }
+    expect(asm.getStatus().receivedCount).toBe(1);
+
+    // 2) Inject a +1 slot slip while pruned (consecutiveMisses < 12) -> adjacent ±1 probe must recover block 1
+    await asm.pushSoftSlot(noise, true);
+    for (let i = 0; i < S; i++) {
+      await asm.pushSoftSlot(toSoft32(msg.superframes[1].slice(i * 4, (i + 1) * 4)), true);
+    }
+    expect(asm.getStatus().receivedCount).toBe(2);
+
+    // 3) Inject a 3-slot slip (>1) -> after >=12 misses, full-shift fallback must recover block 2 and complete
+    for (let k = 0; k < 3; k++) await asm.pushSoftSlot(noise, true);
+    let st = asm.getStatus();
+    for (let repeat = 0; repeat < 2 && !st.complete; repeat++) {
+      for (let i = 0; i < S; i++) {
+        st = await asm.pushSoftSlot(toSoft32(msg.superframes[2].slice(i * 4, (i + 1) * 4)), true);
+        if (st.complete) break;
+      }
+    }
+    expect(st.complete).toBe(true);
+    expect(st.text).toBe(text);
+
+    // 4) Switch to a brand-new message at an offset shift while completedText !== null -> must bypass pruning and decode
+    const nextMsg = await encodeMessage('NewMsgAfterComplete', 5, false, 'standard', false);
+    for (let k = 0; k < 4; k++) await asm.pushSoftSlot(noise, true);
+    for (let i = 0; i < nextMsg.profile.slots; i++) {
+      st = await asm.pushSoftSlot(toSoft32(nextMsg.superframes[0].slice(i * 4, (i + 1) * 4)), true);
+    }
+    expect(st.complete).toBe(true);
+    expect(st.text).toBe('NewMsgAfterComplete');
+  });
 });

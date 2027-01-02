@@ -22,6 +22,7 @@ export const POLAR_BYTE_LENGTH = POLAR_WIDTH * POLAR_HEIGHT * 4; // 5,760 bytes
 
 export interface PolarReadbackResult {
   polarRgba: Uint8ClampedArray;
+  roiRgba?: Uint8ClampedArray;
   timeMs: number;
   ellipse: OrbEllipse;
 }
@@ -159,6 +160,24 @@ void main() {
 }
 `;
 
+
+// Unflipped UV crop matching Canvas2D top-down ImageData row order:
+// With default UNPACK_FLIP_Y_WEBGL=false, video top is v=0; FULLSCREEN_VS places vUv.y=0
+// at FBO bottom row 0, which gl.readPixels reads into output row 0 (= top of ROI).
+const ROI_CROP_FS = `#version 300 es
+precision highp float;
+
+in vec2 vUv;
+uniform highp sampler2D uVideoTex;
+uniform vec4 uCropUv;
+out vec4 fragColor;
+
+void main() {
+  vec2 vidUv = uCropUv.xy + vUv * uCropUv.zw;
+  fragColor = texture(uVideoTex, vidUv);
+}
+`;
+
 function compileShader(gl: WebGL2RenderingContext, type: number, src: string): WebGLShader {
   const sh = gl.createShader(type);
   if (!sh) throw new Error('Failed to create polar unwarp shader');
@@ -205,6 +224,14 @@ export class GpuPolarUnwarper {
   private videoTex!: WebGLTexture;
   private polarFbo!: WebGLFramebuffer;
   private polarTex!: WebGLTexture;
+  private roiProgram!: WebGLProgram;
+  private roiUniforms!: {
+    uVideoTex: WebGLUniformLocation | null;
+    uCropUv: WebGLUniformLocation | null;
+  };
+  private roiFbo!: WebGLFramebuffer;
+  private roiTex!: WebGLTexture;
+  private roiFboSize = 0;
   private pbos: [WebGLBuffer, WebGLBuffer] | null = null;
   private fences: [WebGLSync | null, WebGLSync | null] = [null, null];
   private pboMeta: [
@@ -324,12 +351,49 @@ export class GpuPolarUnwarper {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.bindTexture(gl.TEXTURE_2D, null);
 
+    this.roiProgram = createProgram(gl, FULLSCREEN_VS, ROI_CROP_FS);
+    this.roiUniforms = {
+      uVideoTex: gl.getUniformLocation(this.roiProgram, 'uVideoTex'),
+      uCropUv: gl.getUniformLocation(this.roiProgram, 'uCropUv'),
+    };
+    const roiFbo = gl.createFramebuffer();
+    const roiTex = gl.createTexture();
+    if (!roiFbo || !roiTex) {
+      throw new Error('Failed to allocate GPU ROI crop resources');
+    }
+    this.roiFbo = roiFbo;
+    this.roiTex = roiTex;
+    this.roiFboSize = 0;
+    this.ensureRoiFbo(128);
+
     // Direct texture-backed FBO readPixels (zero-drop, zero-lag for 100 ms DBPSK)
     this.pbos = null;
     this.usePbo = false;
     this.fences = [null, null];
     this.pboMeta = [null, null];
     this.writeIdx = 0;
+  }
+
+  private ensureRoiFbo(size: number): void {
+    if (this.roiFboSize === size) return;
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, this.roiTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.roiFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.roiTex, 0);
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      throw new Error('ROI crop texture FBO incomplete');
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    this.roiFboSize = size;
   }
 
   /**
@@ -341,7 +405,8 @@ export class GpuPolarUnwarper {
     video: HTMLVideoElement,
     timeMs: number,
     ellipse: OrbEllipse,
-    roiSize: number
+    roiSize: number,
+    includeRoi = false
   ): PolarReadbackResult | null {
     if (this.contextLost || video.videoWidth === 0 || video.videoHeight === 0) return null;
     const gl = this.gl;
@@ -431,10 +496,30 @@ export class GpuPolarUnwarper {
       gl.flush();
       this.writeIdx = 1 - this.writeIdx;
     } else {
+      gl.pixelStorei(gl.PACK_ALIGNMENT, 4);
       const out = new Uint8ClampedArray(POLAR_BYTE_LENGTH);
       gl.readPixels(0, 0, POLAR_WIDTH, POLAR_HEIGHT, gl.RGBA, gl.UNSIGNED_BYTE, out);
+
+      let roiRgba: Uint8ClampedArray | undefined;
+      if (includeRoi) {
+        const targetRoiSize = Math.max(16, Math.round(roiSize));
+        this.ensureRoiFbo(targetRoiSize);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.videoTex);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.roiFbo);
+        gl.viewport(0, 0, targetRoiSize, targetRoiSize);
+        gl.useProgram(this.roiProgram);
+        gl.bindVertexArray(this.quadVao);
+        gl.uniform1i(this.roiUniforms.uVideoTex, 0);
+        gl.uniform4f(this.roiUniforms.uCropUv, sx, sy, sw, sh);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        roiRgba = new Uint8ClampedArray(targetRoiSize * targetRoiSize * 4);
+        gl.readPixels(0, 0, targetRoiSize, targetRoiSize, gl.RGBA, gl.UNSIGNED_BYTE, roiRgba);
+      }
+
       readyResult = {
         polarRgba: out,
+        ...(roiRgba ? { roiRgba } : {}),
         timeMs,
         ellipse: { ...ellipse },
       };
@@ -476,6 +561,10 @@ export class GpuPolarUnwarper {
       gl.deleteTexture(this.polarTex);
       gl.deleteFramebuffer(this.polarFbo);
       gl.deleteProgram(this.program);
+      gl.deleteTexture(this.roiTex);
+      gl.deleteFramebuffer(this.roiFbo);
+      gl.deleteProgram(this.roiProgram);
+      this.roiFboSize = 0;
     }
   }
 }

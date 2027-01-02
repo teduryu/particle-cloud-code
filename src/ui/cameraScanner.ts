@@ -342,7 +342,10 @@ export class CameraScannerController {
 
     if (!this.completed && !this.busy && this.video.readyState >= 2 && this.video.videoWidth > 0) {
       const hasGpuAndEllipse = this.gpuUnwarper !== null && this.lastValidEllipse !== null;
-      const geomSyncInterval = this.lastPilotLocked ? 10 : 5;
+      // Adaptive geometry sync cadence: fast 5-frame cadence before lock, ~200-266ms wall-clock when locked
+      const lockedSyncInterval =
+        this.lastFrameIntervalMs > 0 && this.lastFrameIntervalMs < 22 ? 12 : 8;
+      const geomSyncInterval = this.lastPilotLocked ? lockedSyncInterval : 5;
       const isGeomSyncTick = this.polarFrameCounter % geomSyncInterval === 0;
       this.polarFrameCounter++;
 
@@ -351,31 +354,37 @@ export class CameraScannerController {
           this.video,
           frameTimeMs,
           this.lastValidEllipse!,
-          ROI_SIZE
+          ROI_SIZE,
+          isGeomSyncTick
         );
         if (polar) {
           this.lastDispatchUsedGpuPolar = true;
           this.busy = true;
           if (isGeomSyncTick) {
             // Geometry-only 128×128 ROI sync paired with full-res GPU polar frame:
-            // keeps 100% of signal frames in the decoder buffer on the exact same GPU shader.
-            const vw = this.video.videoWidth;
-            const vh = this.video.videoHeight;
-            const side = Math.min(vw, vh);
-            const sx = (vw - side) * 0.5;
-            const sy = (vh - side) * 0.5;
-            this.roiCtx.drawImage(this.video, sx, sy, side, side, 0, 0, ROI_SIZE, ROI_SIZE);
-            const imgData = this.roiCtx.getImageData(0, 0, ROI_SIZE, ROI_SIZE);
+            // reuses the already-uploaded WebGL2 videoTex (zero Canvas2D drawImage/getImageData stall).
+            let roiBuffer: ArrayBuffer;
+            if (polar.roiRgba) {
+              roiBuffer = polar.roiRgba.buffer as ArrayBuffer;
+            } else {
+              const vw = this.video.videoWidth;
+              const vh = this.video.videoHeight;
+              const side = Math.min(vw, vh);
+              const sx = (vw - side) * 0.5;
+              const sy = (vh - side) * 0.5;
+              this.roiCtx.drawImage(this.video, sx, sy, side, side, 0, 0, ROI_SIZE, ROI_SIZE);
+              roiBuffer = this.roiCtx.getImageData(0, 0, ROI_SIZE, ROI_SIZE).data.buffer as ArrayBuffer;
+            }
             this.worker.postMessage(
               {
                 type: 'syncPolarFrame',
-                roiBuffer: imgData.data.buffer,
+                roiBuffer,
                 roiSize: ROI_SIZE,
                 polarBuffer: polar.polarRgba.buffer,
                 timeMs: polar.timeMs,
                 ellipse: polar.ellipse,
               },
-              [imgData.data.buffer, polar.polarRgba.buffer]
+              [roiBuffer, polar.polarRgba.buffer]
             );
           } else {
             this.worker.postMessage(
