@@ -1,39 +1,97 @@
 import {
-  computeZoneModulation,
+  COLOR_BLUE_RGB,
+  COLOR_CYAN_RGB,
+  COLOR_DEEP_BLUE_RGB,
+  COLOR_DEEP_CYAN_RGB,
+  computeDbpskZoneModulation,
   DEFAULT_RAMP_MS,
   DEFAULT_SLOT_DURATION_MS,
-  modulatedColorRgb,
 } from '../core/modem.ts';
 import { EncodedMessage } from '../core/protocol.ts';
-import { sampleZoneIndex } from '../core/zones.ts';
+import { sampleZoneIndex, TOTAL_ZONES } from '../core/zones.ts';
 import { ROI_SIZE } from '../decoder/cvPipeline.ts';
 
 /**
- * Phase 1 Synthetic Optical Channel Simulator.
- * Renders a realistic degraded 128x128 RGBA camera frame directly from an EncodedMessage,
- * injecting:
- * - Arbitrary 0..360° rotation
- * - 0..35° 3D perspective tilt (elliptical foreshortening)
- * - Handheld translational tremor (px) and micro roll (°)
- * - Night Shift warm color cast (blue attenuation + warm tint)
- * - Specular screen glare hotspot
- * - Gaussian sensor read noise
+ * Phase 0 Deterministic Realistic Optical Channel Simulator (v5.0 Rev.2 — Audited).
  *
- * Used both in automated Vitest CI benchmarks and in the interactive Loopback tab!
+ * Models real-world iPhone-to-iPhone optical impairments on a 128x128 RGBA camera ROI:
+ * - Exact 3D projective tilt homography (true circle-center shift + keystone foreshortening)
+ * - Image-space camera roll drift (applied prior to tilt homography, matching physical 3D order)
+ * - CMOS rolling shutter readout skew across image rows (10-30 ms)
+ * - Boxcar camera exposure integration / asynchronous slot frame-mixing (16.7-33.3 ms, unbiased signed time)
+ * - Linear-light Beer-Lambert particle sand density, defocus blur, and additive glare + soft shoulder
+ * - Night Shift / warm tungsten AWB gain matrix + optional warm ambient glass veil
+ * - Independent per-channel RGGB photon shot noise + independent per-channel sensor read noise
+ * - Zero-allocation scratch buffer reuse for fast multi-trial CI benchmarks
+ *
+ * Backward-compatible with existing tests/loopback.test.ts and src/main.ts Tab 3.
  */
 
 export interface OpticalChannelParams {
-  rotationDeg: number;     // 0..360
-  tiltDeg: number;         // 0..35 (elliptical b/a = cos(tilt))
-  tiltAxisDeg: number;     // 0..180
-  tremorPx: number;        // max handheld shift in px (e.g. 0..8)
-  noiseSigma: number;      // 0..25 (8-bit Gaussian read noise)
-  nightShift: number;      // 0..1 (1 = heavy Night Shift warm tint)
-  glareIntensity: number;  // 0..1 (localized specular reflection spot)
-  chromaDepth: number;     // 0..1
-  lumAssist: number;       // 0..0.04
+  rotationDeg: number;        // 0..360 initial in-plane pattern rotation
+  tiltDeg: number;            // 0..85 out-of-plane 3D tilt angle
+  tiltAxisDeg: number;        // 0..180 tilt axis orientation
+  tremorPx: number;           // max handheld translational shift in px (e.g. 0..8)
+  noiseSigma: number;         // 0..25 (8-bit independent per-channel Gaussian sensor read noise)
+  nightShift: number;         // 0..1 (1 = heavy Night Shift warm tint)
+  glareIntensity: number;     // 0..1 (localized specular reflection spot)
+  chromaDepth: number;        // 0..1
+  lumAssist: number;          // 0..0.04
   theme: 'light' | 'dark';
   slotDurationMs: number;
+
+  // --- Phase 0 Realistic Optical Channel Extensions ---
+  projectiveTilt: boolean;
+  focalRatio: number;         // Z / R >= 1.05 (typical phone: 2.2-3.0)
+  rollingShutterMs: number;   // CMOS readout skew across ROI height in ms (12-24 ms)
+  exposureMs: number;         // Shutter integration window in ms (16.7-33.3 ms)
+  exposureSamples: number;    // Midpoint quadrature samples across exposureMs (>= 1)
+  particleSand: boolean;      // Linear-light Beer-Lambert sand + curl filament density
+  coverageFloor: number;      // Minimum particle mist coverage floor in [0, 1]
+  blurSigmaPx: number;        // Linear-light separable Gaussian defocus blur sigma in px
+  glareRadiusPx: number;      // Glare Gaussian radius in px (> 0)
+  glareSoftCap: number;       // Soft tone-mapping ceiling (e.g. 238 for non-clipped glare, 255 for hard)
+  rollDriftDegPerSec: number; // Continuous handheld image-space camera roll drift in deg/sec
+  shotNoiseScale: number;     // Independent per-channel sqrt(Y) photon shot noise scale
+  awbWarmShift: number;       // Warm tungsten AWB gain imbalance (0..1)
+  ambientWarmVeil: number;    // Warm indoor ambient glass reflection veil (0..0.4, R > G > B)
+}
+
+export interface SimulatedFrameMeta {
+  /** Projected image-space position of canonical orb center (u=0, v=0) in ROI pixels. */
+  trueOriginPx: [number, number];
+  /** Geometric ellipse midpoint in ROI pixels (differs from trueOriginPx under projective tilt). */
+  ellipseMidpointPx: [number, number];
+  /** Glare hotspot center in ROI pixels. */
+  glareCenterPx: [number, number];
+  /** Effective pattern rotation angle in degrees. */
+  rotationDegEffective: number;
+}
+
+export interface SimulatorScratch {
+  size: number;
+  rgbLin: Float32Array;
+  blurTmp: Float32Array;
+  bandMods: Float32Array[];
+  modTmp: Float32Array<ArrayBuffer>;
+  cachedBlurSigma: number;
+  cachedBlurKernel: Float32Array;
+}
+
+export function createSimulatorScratch(size = ROI_SIZE): SimulatorScratch {
+  const bandMods: Float32Array[] = new Array(16);
+  for (let i = 0; i < 16; i++) {
+    bandMods[i] = new Float32Array(TOTAL_ZONES);
+  }
+  return {
+    size,
+    rgbLin: new Float32Array(size * size * 3),
+    blurTmp: new Float32Array(size * size * 3),
+    bandMods,
+    modTmp: new Float32Array(TOTAL_ZONES),
+    cachedBlurSigma: -1,
+    cachedBlurKernel: new Float32Array(1),
+  };
 }
 
 export const DEFAULT_CHANNEL_PARAMS: OpticalChannelParams = {
@@ -48,7 +106,252 @@ export const DEFAULT_CHANNEL_PARAMS: OpticalChannelParams = {
   lumAssist: 0.0,
   theme: 'light',
   slotDurationMs: DEFAULT_SLOT_DURATION_MS,
+  projectiveTilt: false,
+  focalRatio: 2.5,
+  rollingShutterMs: 0,
+  exposureMs: 0,
+  exposureSamples: 4,
+  particleSand: false,
+  coverageFloor: 0.72,
+  blurSigmaPx: 0,
+  glareRadiusPx: 9,
+  glareSoftCap: 255,
+  rollDriftDegPerSec: 0,
+  shotNoiseScale: 0,
+  awbWarmShift: 0,
+  ambientWarmVeil: 0,
 };
+
+export interface BenchmarkPreset {
+  id: string;
+  label: string;
+  fps: number;
+  maxSeconds: number;
+  params: Partial<OpticalChannelParams>;
+}
+
+/**
+ * Deterministic Phase 0 CI benchmark presets covering ideal baseline through severe real-world impairments.
+ */
+export const REALISTIC_BENCHMARK_PRESETS: readonly BenchmarkPreset[] = [
+  {
+    id: 'clean_baseline',
+    label: 'Clean Reference (0° tilt, 30fps)',
+    fps: 30,
+    maxSeconds: 6,
+    params: {
+      rotationDeg: 45,
+      tiltDeg: 0,
+      tremorPx: 1.0,
+      noiseSigma: 4.0,
+      theme: 'light',
+    },
+  },
+  {
+    id: 'handheld_realistic_30fps',
+    label: 'Realistic Handheld (15° proj tilt, 16ms RS, 20ms exp, sand, blur)',
+    fps: 30,
+    maxSeconds: 8,
+    params: {
+      rotationDeg: 132,
+      tiltDeg: 15,
+      tiltAxisDeg: 35,
+      projectiveTilt: true,
+      focalRatio: 2.5,
+      rollingShutterMs: 16,
+      exposureMs: 20,
+      particleSand: true,
+      coverageFloor: 0.75,
+      blurSigmaPx: 0.7,
+      tremorPx: 3.0,
+      rollDriftDegPerSec: 2.0,
+      noiseSigma: 5.5,
+      shotNoiseScale: 0.6,
+      theme: 'light',
+    },
+  },
+  {
+    id: 'steep_tilt_30deg',
+    label: 'Steep Projective Tilt 30° (Z/R=2.5, RS+exp+sand)',
+    fps: 30,
+    maxSeconds: 8,
+    params: {
+      rotationDeg: 75,
+      tiltDeg: 30,
+      tiltAxisDeg: 20,
+      projectiveTilt: true,
+      focalRatio: 2.5,
+      rollingShutterMs: 16,
+      exposureMs: 20,
+      particleSand: true,
+      coverageFloor: 0.75,
+      blurSigmaPx: 0.6,
+      tremorPx: 2.5,
+      noiseSigma: 5.0,
+      shotNoiseScale: 0.5,
+      theme: 'light',
+    },
+  },
+  {
+    id: 'steep_tilt_35deg',
+    label: 'Extreme Projective Tilt 35° (Z/R=2.3, affine center-shift stress)',
+    fps: 30,
+    maxSeconds: 8,
+    params: {
+      rotationDeg: 210,
+      tiltDeg: 35,
+      tiltAxisDeg: 55,
+      projectiveTilt: true,
+      focalRatio: 2.3,
+      rollingShutterMs: 16,
+      exposureMs: 20,
+      particleSand: true,
+      coverageFloor: 0.72,
+      blurSigmaPx: 0.7,
+      tremorPx: 3.0,
+      noiseSigma: 5.5,
+      shotNoiseScale: 0.6,
+      theme: 'light',
+    },
+  },
+  {
+    id: 'soft_specular_glare',
+    label: 'Broad Soft Specular Glare (non-clipped shoulder, 22px radius)',
+    fps: 30,
+    maxSeconds: 8,
+    params: {
+      rotationDeg: 110,
+      tiltDeg: 15,
+      tiltAxisDeg: 30,
+      projectiveTilt: true,
+      rollingShutterMs: 14,
+      exposureMs: 20,
+      particleSand: true,
+      coverageFloor: 0.75,
+      glareIntensity: 0.85,
+      glareRadiusPx: 22,
+      glareSoftCap: 238,
+      tremorPx: 2.5,
+      noiseSigma: 5.0,
+      theme: 'light',
+    },
+  },
+  {
+    id: 'heavy_night_shift_awb',
+    label: 'Heavy Night Shift + Warm Tungsten AWB + Warm Glass Veil (Light Mode)',
+    fps: 30,
+    maxSeconds: 8,
+    params: {
+      rotationDeg: 295,
+      tiltDeg: 12,
+      projectiveTilt: true,
+      rollingShutterMs: 14,
+      exposureMs: 20,
+      particleSand: true,
+      coverageFloor: 0.75,
+      nightShift: 0.85,
+      awbWarmShift: 0.65,
+      ambientWarmVeil: 0.16,
+      tremorPx: 2.5,
+      noiseSigma: 5.0,
+      theme: 'light',
+    },
+  },
+  {
+    id: 'indoor_dim_33ms_exposure',
+    label: 'Indoor Dim 33.3ms Exposure + 24ms RS + High Noise',
+    fps: 30,
+    maxSeconds: 8,
+    params: {
+      rotationDeg: 165,
+      tiltDeg: 18,
+      projectiveTilt: true,
+      rollingShutterMs: 24,
+      exposureMs: 33.33,
+      exposureSamples: 5,
+      particleSand: true,
+      coverageFloor: 0.72,
+      blurSigmaPx: 0.9,
+      tremorPx: 3.5,
+      noiseSigma: 9.0,
+      shotNoiseScale: 1.0,
+      theme: 'dark',
+    },
+  },
+  {
+    id: 'combined_stress_handheld',
+    label: 'Combined Stress (25° proj tilt + glare + Night Shift + tremor + roll)',
+    fps: 30,
+    maxSeconds: 10,
+    params: {
+      rotationDeg: 35,
+      tiltDeg: 25,
+      tiltAxisDeg: 40,
+      projectiveTilt: true,
+      focalRatio: 2.5,
+      rollingShutterMs: 18,
+      exposureMs: 25,
+      particleSand: true,
+      coverageFloor: 0.72,
+      blurSigmaPx: 0.8,
+      glareIntensity: 0.65,
+      glareRadiusPx: 18,
+      glareSoftCap: 240,
+      nightShift: 0.55,
+      awbWarmShift: 0.35,
+      ambientWarmVeil: 0.08,
+      tremorPx: 4.5,
+      rollDriftDegPerSec: 4.0,
+      noiseSigma: 7.0,
+      shotNoiseScale: 0.8,
+      theme: 'light',
+    },
+  },
+];
+
+// Fast IEC 61966-2-1 sRGB <-> Linear LUTs (eliminates millions of Math.pow calls in CI sweeps)
+const SRGB_LUT_SIZE = 1024;
+const SRGB_TO_LIN_LUT = new Float32Array(SRGB_LUT_SIZE + 1);
+const LIN_TO_SRGB_LUT = new Float32Array(SRGB_LUT_SIZE + 1);
+for (let i = 0; i <= SRGB_LUT_SIZE; i++) {
+  const x = i / SRGB_LUT_SIZE;
+  SRGB_TO_LIN_LUT[i] = x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
+  LIN_TO_SRGB_LUT[i] = x <= 0.0031308 ? 12.92 * x : 1.055 * Math.pow(x, 1 / 2.4) - 0.055;
+}
+
+function srgbToLinear(s: number): number {
+  if (s <= 0) return 0;
+  if (s >= 1) return 1;
+  return SRGB_TO_LIN_LUT[(s * SRGB_LUT_SIZE + 0.5) | 0];
+}
+
+function linearToSrgb(l: number): number {
+  if (l <= 0) return 0;
+  if (l >= 1) return 1;
+  return LIN_TO_SRGB_LUT[(l * SRGB_LUT_SIZE + 0.5) | 0];
+}
+
+// Precomputed linear constants for v5.0 audited MID & DEEP cores (synced with modem.ts & particleOrb.ts Pass 4)
+const MID_PLUS_LIN: readonly [number, number, number] = [
+  srgbToLinear(COLOR_BLUE_RGB[0]),
+  srgbToLinear(COLOR_BLUE_RGB[1]),
+  srgbToLinear(COLOR_BLUE_RGB[2]),
+];
+const MID_MINUS_LIN: readonly [number, number, number] = [
+  srgbToLinear(COLOR_CYAN_RGB[0]),
+  srgbToLinear(COLOR_CYAN_RGB[1]),
+  srgbToLinear(COLOR_CYAN_RGB[2]),
+];
+const DEEP_PLUS_LIN: readonly [number, number, number] = [
+  srgbToLinear(COLOR_DEEP_BLUE_RGB[0]),
+  srgbToLinear(COLOR_DEEP_BLUE_RGB[1]),
+  srgbToLinear(COLOR_DEEP_BLUE_RGB[2]),
+];
+const DEEP_MINUS_LIN: readonly [number, number, number] = [
+  srgbToLinear(COLOR_DEEP_CYAN_RGB[0]),
+  srgbToLinear(COLOR_DEEP_CYAN_RGB[1]),
+  srgbToLinear(COLOR_DEEP_CYAN_RGB[2]),
+];
 
 function gaussianRand(rng: () => number): number {
   const u1 = Math.max(1e-6, rng());
@@ -56,26 +359,160 @@ function gaussianRand(rng: () => number): number {
   return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
 }
 
+function sandHash(x: number, y: number): number {
+  let n = Math.imul(x, 374761393) + Math.imul(y, 668265263);
+  n = (n ^ (n >>> 13)) >>> 0;
+  n = Math.imul(n, 1274126177) >>> 0;
+  return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
+}
+
+/**
+ * Compute time-averaged zone modulation over a boxcar shutter window [tCenter - exp/2, tCenter + exp/2].
+ * Supports signed timestamps without clamping at t = 0.
+ */
+function computeExposureAveragedModulation(
+  msg: EncodedMessage,
+  tCenterMs: number,
+  slotDurationMs: number,
+  exposureMs: number,
+  samples: number,
+  out: Float32Array,
+  modTmp: Float32Array<ArrayBuffer>
+): void {
+  out.fill(0);
+  const n = exposureMs > 0 ? samples : 1;
+  const invN = 1 / n;
+  for (let s = 0; s < n; s++) {
+    const frac = n === 1 ? 0 : (s + 0.5) / n - 0.5;
+    const t = tCenterMs + frac * exposureMs;
+    computeDbpskZoneModulation(msg.dbpskStates, t, slotDurationMs, DEFAULT_RAMP_MS, modTmp);
+    for (let z = 0; z < TOTAL_ZONES; z++) {
+      out[z] += modTmp[z] * invN;
+    }
+  }
+}
+
+/**
+ * Linear-light separable Gaussian blur on a float RGB buffer (size x size x 3).
+ */
+function applySeparableBlur(
+  buf: Float32Array,
+  size: number,
+  sigma: number,
+  scratch: SimulatorScratch
+): void {
+  if (sigma <= 0.05) return;
+  const radius = Math.min(6, Math.max(1, Math.ceil(sigma * 2.5)));
+  let kernel = scratch.cachedBlurKernel;
+  if (scratch.cachedBlurSigma !== sigma || kernel.length !== radius * 2 + 1) {
+    kernel = new Float32Array(radius * 2 + 1);
+    let sum = 0;
+    const inv2s2 = 1 / (2 * sigma * sigma);
+    for (let k = -radius; k <= radius; k++) {
+      const w = Math.exp(-k * k * inv2s2);
+      kernel[k + radius] = w;
+      sum += w;
+    }
+    for (let i = 0; i < kernel.length; i++) kernel[i] /= sum;
+    scratch.cachedBlurSigma = sigma;
+    scratch.cachedBlurKernel = kernel;
+  }
+
+  const tmp = scratch.blurTmp;
+
+  // Horizontal pass
+  for (let y = 0; y < size; y++) {
+    const rowOff = y * size * 3;
+    for (let x = 0; x < size; x++) {
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      for (let k = -radius; k <= radius; k++) {
+        const sx = Math.max(0, Math.min(size - 1, x + k));
+        const w = kernel[k + radius];
+        const idx = rowOff + sx * 3;
+        r += buf[idx] * w;
+        g += buf[idx + 1] * w;
+        b += buf[idx + 2] * w;
+      }
+      const outIdx = rowOff + x * 3;
+      tmp[outIdx] = r;
+      tmp[outIdx + 1] = g;
+      tmp[outIdx + 2] = b;
+    }
+  }
+
+  // Vertical pass
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      for (let k = -radius; k <= radius; k++) {
+        const sy = Math.max(0, Math.min(size - 1, y + k));
+        const w = kernel[k + radius];
+        const idx = (sy * size + x) * 3;
+        r += tmp[idx] * w;
+        g += tmp[idx + 1] * w;
+        b += tmp[idx + 2] * w;
+      }
+      const outIdx = (y * size + x) * 3;
+      buf[outIdx] = r;
+      buf[outIdx + 1] = g;
+      buf[outIdx + 2] = b;
+    }
+  }
+}
+
 /**
  * Synthesize a single degraded 128x128 RGBA camera frame at timestamp timeMs.
+ * Optional `scratch` enables zero-allocation multi-trial sweeps; optional `outMeta` captures ground truth.
  */
 export function synthesizeCameraFrame(
   msg: EncodedMessage,
   timeMs: number,
   params: Partial<OpticalChannelParams> = {},
-  rng: () => number = Math.random
+  rng: () => number = Math.random,
+  scratch?: SimulatorScratch,
+  outMeta?: SimulatedFrameMeta
 ): Uint8ClampedArray {
   const p = { ...DEFAULT_CHANNEL_PARAMS, ...params };
-  const size = ROI_SIZE;
-  const rgba = new Uint8ClampedArray(size * size * 4);
 
-  const slotIdx = Math.floor(timeMs / p.slotDurationMs) % msg.slots.length;
-  const zoneMod = computeZoneModulation(
-    msg.slots[slotIdx],
-    timeMs,
-    p.slotDurationMs,
-    DEFAULT_RAMP_MS
+  // Defensive parameter validation & clamping (prevents NaN / Infinity / div-by-zero)
+  if (!Number.isFinite(p.slotDurationMs) || p.slotDurationMs <= 0) {
+    throw new RangeError(`slotDurationMs must be > 0, got ${p.slotDurationMs}`);
+  }
+  const tiltDeg = Math.max(0, Math.min(85, Number.isFinite(p.tiltDeg) ? p.tiltDeg : 0));
+  const dProj = Math.max(1.05, Number.isFinite(p.focalRatio) ? p.focalRatio : 2.5);
+  const expSamples = Math.max(
+    1,
+    Math.round(Number.isFinite(p.exposureSamples) ? p.exposureSamples : 1)
   );
+  const glareIntensity = Math.max(0, Math.min(1, Number.isFinite(p.glareIntensity) ? p.glareIntensity : 0));
+  const glareRadiusPx = Number.isFinite(p.glareRadiusPx) && p.glareRadiusPx > 0 ? p.glareRadiusPx : 9;
+  const glareSoftCapNorm = Math.max(0.5, Math.min(1.0, p.glareSoftCap / 255));
+  const coverageFloor = Math.max(0, Math.min(1, Number.isFinite(p.coverageFloor) ? p.coverageFloor : 0.72));
+
+  const size = ROI_SIZE;
+  const buf = scratch && scratch.size === size ? scratch : createSimulatorScratch(size);
+  const rgba = new Uint8ClampedArray(size * size * 4);
+  const rgbLin = buf.rgbLin;
+
+  // Quantize rolling shutter into 16 horizontal bands
+  const rsBands = p.rollingShutterMs > 0 ? 16 : 1;
+  for (let b = 0; b < rsBands; b++) {
+    const bandFrac = rsBands === 1 ? 0 : (b + 0.5) / rsBands - 0.5;
+    const tBand = timeMs + bandFrac * p.rollingShutterMs;
+    computeExposureAveragedModulation(
+      msg,
+      tBand,
+      p.slotDurationMs,
+      p.exposureMs,
+      expSamples,
+      buf.bandMods[b],
+      buf.modTmp
+    );
+  }
 
   // Simulated handheld tremor (smoothly drifting + small jitter)
   const dx = Math.sin(timeMs * 0.0045) * p.tremorPx + (rng() - 0.5) * p.tremorPx * 0.35;
@@ -84,82 +521,208 @@ export function synthesizeCameraFrame(
   const cy = size * 0.5 + dy;
 
   const baseR = size * 0.39;
+  const tiltRad = (tiltDeg * Math.PI) / 180;
+  const cosT = Math.cos(tiltRad);
+  const sinT = Math.sin(tiltRad);
+
   const a = baseR;
-  const b = baseR * Math.cos((p.tiltDeg * Math.PI) / 180);
-  const phi = (p.tiltAxisDeg * Math.PI) / 180;
+  const bAxis = baseR * cosT;
+
+  // Image-space camera roll drift rotates the image frame BEFORE the tilt homography
+  const cameraRollDeg = (p.rollDriftDegPerSec * timeMs) / 1000;
+  const phi = ((p.tiltAxisDeg + cameraRollDeg) * Math.PI) / 180;
   const cosP = Math.cos(phi);
   const sinP = Math.sin(phi);
   const rotRad = (p.rotationDeg * Math.PI) / 180;
 
-  const bgR = p.theme === 'dark' ? 12 : 252;
-  const bgG = p.theme === 'dark' ? 15 : 252;
-  const bgB = p.theme === 'dark' ? 22 : 252;
+  const bgLinR = srgbToLinear((p.theme === 'dark' ? 12 : 252) / 255);
+  const bgLinG = srgbToLinear((p.theme === 'dark' ? 15 : 252) / 255);
+  const bgLinB = srgbToLinear((p.theme === 'dark' ? 22 : 252) / 255);
 
   // Glare hotspot position (top-right quadrant of orb)
   const gx = cx + baseR * 0.35;
   const gy = cy - baseR * 0.30;
+  const inv2GlareSigma2 = 1 / (2 * glareRadiusPx * glareRadiusPx);
+
+  // Compute ground-truth geometric ellipse midpoint vs projected (u=0,v=0) origin
+  if (outMeta) {
+    outMeta.trueOriginPx = [cx, cy];
+    if (p.projectiveTilt && tiltDeg > 0.1) {
+      // Forward endpoints along tilt minor axis v = +1 and v = -1:
+      const yPlus = (dProj * cosT) / (dProj - sinT);
+      const yMinus = (-dProj * cosT) / (dProj + sinT);
+      const yMidNorm = 0.5 * (yPlus + yMinus);
+      // Rotate back from tilt-axis frame to image coordinates
+      outMeta.ellipseMidpointPx = [
+        cx - sinP * yMidNorm * baseR,
+        cy + cosP * yMidNorm * baseR,
+      ];
+    } else {
+      outMeta.ellipseMidpointPx = [cx, cy];
+    }
+    outMeta.glareCenterPx = [gx, gy];
+    outMeta.rotationDegEffective = p.rotationDeg + cameraRollDeg;
+  }
 
   for (let y = 0; y < size; y++) {
+    const bandIdx = rsBands === 1 ? 0 : Math.min(rsBands - 1, Math.floor((y * rsBands) / size));
+    const zoneMod = buf.bandMods[bandIdx];
+
     for (let x = 0; x < size; x++) {
-      // Inverse affine map from pixel (x, y) to canonical disk (u, v)
       const rx = x - cx;
       const ry = y - cy;
-      const u = (cosP * rx + sinP * ry) / a;
-      const v = (-sinP * rx + cosP * ry) / b;
+
+      // Rotate into camera-rolled tilt-axis frame
+      const tx = cosP * rx + sinP * ry;
+      const ty = -sinP * rx + cosP * ry;
+
+      let u: number;
+      let v: number;
+      if (p.projectiveTilt && tiltDeg > 0.1) {
+        const xp = tx / baseR;
+        const yp = ty / baseR;
+        const denom = dProj * cosT + yp * sinT;
+        if (denom <= 0.15) {
+          u = 10;
+          v = 10;
+        } else {
+          v = (dProj * yp) / denom;
+          u = (xp * (dProj - v * sinT)) / dProj;
+        }
+      } else {
+        u = tx / a;
+        v = ty / bAxis;
+      }
+
       const dist = Math.hypot(u, v);
 
-      let rF = bgR;
-      let gF = bgG;
-      let bF = bgB;
+      let lR = bgLinR;
+      let lG = bgLinG;
+      let lB = bgLinB;
 
       if (dist <= 1.04) {
         const zIdx = sampleZoneIndex(u, v, rotRad, 0.0);
         const modVal = zIdx >= 0 ? zoneMod[zIdx] : 0;
-        const [cr, cg, cb] = modulatedColorRgb(modVal, p.chromaDepth, p.lumAssist);
+        const tMod = Math.max(0, Math.min(1, 0.5 + 0.5 * modVal * p.chromaDepth));
+        const lumMul = 1 + modVal * p.lumAssist;
+        const crL = (MID_MINUS_LIN[0] + (MID_PLUS_LIN[0] - MID_MINUS_LIN[0]) * tMod) * lumMul;
+        const cgL = (MID_MINUS_LIN[1] + (MID_PLUS_LIN[1] - MID_MINUS_LIN[1]) * tMod) * lumMul;
+        const cbL = (MID_MINUS_LIN[2] + (MID_PLUS_LIN[2] - MID_MINUS_LIN[2]) * tMod) * lumMul;
 
-        // Seamless Apple Quick Start radial density (zero hollow center, feathered mist halo)
-        let alpha = 0.70;
-        if (dist > 0.94) alpha = Math.max(0, alpha * (1 - (dist - 0.94) / 0.12));
+        if (p.particleSand) {
+          const ang = Math.atan2(v, u);
+          const f1 = Math.sin(dist * 9.5 + ang * 3.0 - timeMs * 0.0018);
+          const f2 = Math.cos(dist * 17.0 - ang * 5.0 + timeMs * 0.0013);
+          const grain = sandHash(x + Math.floor(timeMs * 0.03), y + Math.floor(timeMs * 0.02));
+          const filament = Math.max(0, 0.5 * (f1 * 0.6 + f2 * 0.4) + 0.5);
 
-        // Add subtle decorative swirl texture (unmodulated)
-        const swirl = 0.05 * Math.sin(dist * 12 + Math.atan2(v, u) * 3 - timeMs * 0.002);
-        alpha = Math.max(0, Math.min(1, alpha + swirl));
+          let opticalDepth = 0.22 + 0.52 * filament + 0.18 * (grain - 0.5);
+          if (dist > 0.90) {
+            opticalDepth *= Math.max(0, 1 - (dist - 0.90) / 0.14);
+          }
+          const rawCov = 1 - Math.exp(-3.4 * Math.max(0, opticalDepth));
+          const edgeScale = dist > 0.90 ? Math.max(0, 1 - (dist - 0.90) / 0.14) : 1;
+          const cov = Math.min(1, Math.max(coverageFloor * edgeScale, rawCov));
 
-        rF = bgR * (1 - alpha) + cr * 255 * alpha;
-        gF = bgG * (1 - alpha) + cg * 255 * alpha;
-        bF = bgB * (1 - alpha) + cb * 255 * alpha;
+          // Linear-light Beer-Lambert blend of MID and DEEP
+          const rich = Math.max(0, Math.min(1, (opticalDepth - 0.20) / 0.55));
+          const dR = (DEEP_MINUS_LIN[0] + (DEEP_PLUS_LIN[0] - DEEP_MINUS_LIN[0]) * tMod) * lumMul;
+          const dG = (DEEP_MINUS_LIN[1] + (DEEP_PLUS_LIN[1] - DEEP_MINUS_LIN[1]) * tMod) * lumMul;
+          const dB = (DEEP_MINUS_LIN[2] + (DEEP_PLUS_LIN[2] - DEEP_MINUS_LIN[2]) * tMod) * lumMul;
+
+          const sR = crL * (1 - rich * 0.55) + dR * (rich * 0.55);
+          const sG = cgL * (1 - rich * 0.55) + dG * (rich * 0.55);
+          const sB = cbL * (1 - rich * 0.55) + dB * (rich * 0.55);
+
+          lR = bgLinR * (1 - cov) + sR * cov;
+          lG = bgLinG * (1 - cov) + sG * cov;
+          lB = bgLinB * (1 - cov) + sB * cov;
+        } else {
+          let alpha = 0.70;
+          if (dist > 0.94) alpha = Math.max(0, alpha * (1 - (dist - 0.94) / 0.12));
+          const swirl = 0.05 * Math.sin(dist * 12 + Math.atan2(v, u) * 3 - timeMs * 0.002);
+          alpha = Math.max(0, Math.min(1, alpha + swirl));
+
+          lR = bgLinR * (1 - alpha) + crL * alpha;
+          lG = bgLinG * (1 - alpha) + cgL * alpha;
+          lB = bgLinB * (1 - alpha) + cbL * alpha;
+        }
       }
 
-      // Night Shift warm color cast (cuts blue by up to ~40%, shifts warm)
-      if (p.nightShift > 0) {
-        bF *= 1 - 0.40 * p.nightShift;
-        gF *= 1 - 0.08 * p.nightShift;
-        rF = Math.min(255, rF + 14 * p.nightShift);
+      // Warm ambient glass reflection veil (linear-light additive)
+      if (p.ambientWarmVeil > 0) {
+        lR += p.ambientWarmVeil * 1.15;
+        lG += p.ambientWarmVeil * 0.88;
+        lB += p.ambientWarmVeil * 0.42;
       }
 
-      // Specular glare spot
-      if (p.glareIntensity > 0) {
+      // Physically additive specular glare + soft tone-mapping shoulder
+      if (glareIntensity > 0) {
         const gd2 = (x - gx) * (x - gx) + (y - gy) * (y - gy);
-        const glare = p.glareIntensity * 220 * Math.exp(-gd2 / (2 * 9 * 9));
-        rF += glare;
-        gF += glare;
-        bF += glare;
+        const gLin = glareIntensity * 1.65 * Math.exp(-gd2 * inv2GlareSigma2);
+        lR += gLin;
+        lG += gLin;
+        lB += gLin;
+        if (p.glareSoftCap < 255) {
+          const capLin = srgbToLinear(glareSoftCapNorm);
+          // Smooth Reinhard highlight shoulder below hard 246 clip mask
+          const knee = capLin * 0.72;
+          const head = Math.max(0.05, capLin - knee);
+          if (lR > knee) lR = knee + (head * (lR - knee)) / (head + (lR - knee));
+          if (lG > knee) lG = knee + (head * (lG - knee)) / (head + (lG - knee));
+          if (lB > knee) lB = knee + (head * (lB - knee)) / (head + (lB - knee));
+        }
       }
 
-      // Gaussian read noise
-      if (p.noiseSigma > 0) {
-        const n = gaussianRand(rng) * p.noiseSigma;
-        rF += n;
-        gF += n;
-        bF += n;
-      }
-
-      const idx = (y * size + x) * 4;
-      rgba[idx] = Math.max(0, Math.min(255, Math.round(rF)));
-      rgba[idx + 1] = Math.max(0, Math.min(255, Math.round(gF)));
-      rgba[idx + 2] = Math.max(0, Math.min(255, Math.round(bF)));
-      rgba[idx + 3] = 255;
+      const fIdx = (y * size + x) * 3;
+      rgbLin[fIdx] = lR;
+      rgbLin[fIdx + 1] = lG;
+      rgbLin[fIdx + 2] = lB;
     }
+  }
+
+  // Optical defocus blur in linear light
+  if (p.blurSigmaPx > 0.05) {
+    applySeparableBlur(rgbLin, size, p.blurSigmaPx, buf);
+  }
+
+  // Sensor ISP: linear Night Shift / AWB gains -> sRGB -> independent per-channel shot & read noise
+  const nsB = 1 - 0.55 * p.nightShift;
+  const nsG = 1 - 0.14 * p.nightShift;
+  const nsR = 1 + 0.10 * p.nightShift;
+  const awbR = 1 + 0.24 * p.awbWarmShift;
+  const awbG = 1 + 0.04 * p.awbWarmShift;
+  const awbB = 1 - 0.34 * p.awbWarmShift;
+
+  for (let i = 0, px = 0; i < size * size; i++, px += 3) {
+    let lR = rgbLin[px] * nsR * awbR;
+    let lG = rgbLin[px + 1] * nsG * awbG;
+    let lB = rgbLin[px + 2] * nsB * awbB;
+
+    // Linear photon shot noise (independent per RGGB channel, proportional to sqrt(channel))
+    if (p.shotNoiseScale > 0) {
+      const k = p.shotNoiseScale * 0.018;
+      lR += gaussianRand(rng) * k * Math.sqrt(Math.max(0.01, lR));
+      lG += gaussianRand(rng) * k * Math.sqrt(Math.max(0.01, lG));
+      lB += gaussianRand(rng) * k * Math.sqrt(Math.max(0.01, lB));
+    }
+
+    let rF = linearToSrgb(lR) * 255;
+    let gF = linearToSrgb(lG) * 255;
+    let bF = linearToSrgb(lB) * 255;
+
+    // Independent per-channel RGGB sensor read noise (fixes correlated luminance-only cancellation!)
+    if (p.noiseSigma > 0) {
+      rF += gaussianRand(rng) * p.noiseSigma;
+      gF += gaussianRand(rng) * p.noiseSigma;
+      bF += gaussianRand(rng) * p.noiseSigma;
+    }
+
+    const idx = i * 4;
+    rgba[idx] = Math.max(0, Math.min(255, Math.round(rF)));
+    rgba[idx + 1] = Math.max(0, Math.min(255, Math.round(gF)));
+    rgba[idx + 2] = Math.max(0, Math.min(255, Math.round(bF)));
+    rgba[idx + 3] = 255;
   }
 
   return rgba;

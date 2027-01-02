@@ -83,13 +83,19 @@
               </p>
             </div>
 
-            <div class="viewfinder-wrap">
+            <div class="viewfinder-wrap" id="viewfinder-wrap">
               <video id="scan-video" playsinline muted autoplay></video>
               <canvas id="scan-overlay" width="256" height="256"></canvas>
               <svg class="viewfinder-ring" viewBox="0 0 220 220" aria-hidden="true">
                 <circle class="ring-track" cx="110" cy="110" r="102" />
                 <circle id="scan-progress-arc" class="ring-progress" cx="110" cy="110" r="102" />
               </svg>
+              <div class="viewfinder-check" aria-hidden="true">
+                <svg viewBox="0 0 64 64" width="64" height="64">
+                  <circle class="check-circle" cx="32" cy="32" r="28" />
+                  <path class="check-mark" d="M20 33.5 L28.5 42 L45 24" />
+                </svg>
+              </div>
             </div>
 
             <div class="scanner-actions">
@@ -134,7 +140,7 @@
             <div class="sim-view-card">
               <h3>不可視クロマ時間差分ヒートマップ</h3>
               <canvas id="sim-hud-canvas" width="128" height="128"></canvas>
-              <p class="mini-note">黄枠＝4つの不可視パイロット / 青・赤＝24データゾーン</p>
+              <p class="mini-note">黄枠＝4つの不可視パイロット / 青・赤＝32データゾーン</p>
             </div>
           </div>
 

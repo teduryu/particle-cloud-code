@@ -1,80 +1,127 @@
-import { DATA_ZONE_LIST, PILOT_ZONE_LIST, TOTAL_ZONES } from './zones.ts';
+import { DATA_ZONE_LIST, DATA_ZONES, PILOT_ZONE_LIST, TOTAL_ZONES } from './zones.ts';
 
 /**
- * Iso-Luminant Monochrome Apple Sky-Blue Smooth-Sine Modem (v3.1 Real-Camera PLL)
+ * Iso-Luminant Apple Sky-Blue Smooth Raised-Cosine DBPSK Modem (v5.0 Phase 4)
  *
- * Exact iso-luminant luminous Apple Sky-Blue pair (matches Apple Quick Start orb):
- * - State +1 (Apple Periwinkle Sky-Blue): #96A6FF -> RGB(150, 166, 255), Y_sRGB = 0.40976
- * - State -1 (Apple Bright Sky-Blue):     #2AB6FC -> RGB( 42, 182, 252), Y_sRGB = 0.40976 (ΔY = 0.00000!)
+ * Audited linear-light iso-luminant Apple Quick Start color pairs (strictly in sRGB gamut,
+ * maximizing RGGB Bayer R+2G photodiode energy while maintaining zero luminance flicker):
+ * - MID (sparse/base mist):
+ *   State +1: #83AEFC -> RGB(131, 174, 252), Y_lin = 0.4213
+ *   State -1: #2BB9FB -> RGB( 43, 185, 251), Y_lin = 0.4218 (ΔY = +0.0005, ΔL* = +0.035, 99.8% Bayer R+2G)
+ * - DEEP (caustic stacked cobalt ridges):
+ *   State +1: #6081F3 -> RGB( 96, 129, 243), Y_lin = 0.2466
+ *   State -1: #008AF3 -> RGB(  0, 138, 243), Y_lin = 0.2465 (ΔY = -0.0001, ΔL* = -0.010, +98.0% linear Δ(R-G) vs v4.2, 100.0% Bayer R+2G)
  *
- * Smooth C^inf Raised-Sine Orthogonal Carriers (zero square-wave snaps, +22% RMS energy vs pure sine):
- * - Slot duration: 250 ms (4.0 slots/sec -> 2.0 s/block, 3.75 frames/half-slot @ 30fps)
- * - Data zones (24 zones): 4.0 Hz W_2 smooth wave (period = 250 ms)
- * - Pilot zones (4 chiral non-adjacent beacons at [0°, 60°, 120°, 210°]):
- *   2.0 Hz W_1 smooth wave (period = 500 ms)
+ * v5.0 DBPSK Physical Layer:
+ * - Standard 30 fps Safe Profile: 100.0 ms slot (10.0 slots/sec, 5.0 Hz pilot, 3.0 frames/slot @ 30 fps)
+ * - High-Speed 60 fps Profile:     66.7 ms slot (15.0 slots/sec, 7.5 Hz pilot, 4.0 frames/slot @ 60 fps)
+ * - Conservative Fallback Profile: 125.0 ms slot ( 8.0 slots/sec, 4.0 Hz pilot)
+ * - Data zones (32 zones): 1 bit/zone DBPSK (bit=1 -> polarity flip, bit=0 -> hold) with 16.7 ms raised-cosine ramp
+ * - Outer chiral pilots (4 zones at Ring 2 [0°, 54°, 126°, 216°]): alternating +1/-1 per slot with raised-cosine ramp
  */
 
-export const DEFAULT_SLOT_DURATION_MS = 200; // 5.0 slots/sec (2.5 Hz pilot / 5.0 Hz data -> 1.6s/block)
-export const DEFAULT_RAMP_MS = 16.7;
+export const DEFAULT_SLOT_DURATION_MS = 100; // 10.0 slots/sec (5.0 Hz pilot -> 0.80 s / 8-slot block)
+export const FAST_60FPS_SLOT_DURATION_MS = 66.7; // 15.0 slots/sec (7.5 Hz pilot -> 0.53 s / 8-slot block)
+export const CONSERVATIVE_SLOT_DURATION_MS = 125; // 8.0 slots/sec fallback
+export const DEFAULT_RAMP_MS = 16.7; // Smooth C^1 raised-cosine transition across slot boundaries
 
-export const COLOR_BLUE_RGB = [126 / 255, 174 / 255, 255 / 255] as const; // #7EAEFF (Y=0.4221)
-export const COLOR_CYAN_RGB = [58 / 255, 186 / 255, 249 / 255] as const;  // #3ABAF9 (Y=0.4223)
+// Audited v5.0 MID pair (#83AEFC <-> #2BB9FB, ΔL* = +0.035, ΔY = +0.0005, 99.8% Bayer R+2G)
+export const COLOR_BLUE_RGB = [0x83 / 255, 0xae / 255, 0xfc / 255] as const;
+export const COLOR_CYAN_RGB = [0x2b / 255, 0xb9 / 255, 0xfb / 255] as const;
 
-const TANH_GAIN = 2.2;
-const INV_TANH_GAIN = 1 / Math.tanh(TANH_GAIN);
+// Audited v5.0 DEEP pair (#6081F3 <-> #008AF3, ΔL* = -0.010, ΔY = -0.0001, +98.0% linear Δ(R-G) vs v4.2, 100.0% Bayer R+2G)
+export const COLOR_DEEP_BLUE_RGB = [0x60 / 255, 0x81 / 255, 0xf3 / 255] as const;
+export const COLOR_DEEP_CYAN_RGB = [0x00 / 255, 0x8a / 255, 0xf3 / 255] as const;
 
 /**
- * C^inf smooth raised-sine Manchester wave in [-1, +1].
- * Zero sharp transitions, silky smooth to the human eye, +22% higher RMS carrier energy.
+ * Smooth C^1 raised-cosine transition between prevVal, currVal, nextVal over slotPhase in [0, 1).
+ * Half of the ramp sits before the slot boundary and half after, giving continuous derivatives
+ * and a full flat-top plateau across (1 - rampFrac) of every slot.
  */
-export function manchesterWave(bit: 0 | 1, phase: number, _rampFraction = 0.0835): number {
-  const polarity = bit === 1 ? 1 : -1;
-  const p = ((phase % 1) + 1) % 1;
-  return polarity * Math.tanh(TANH_GAIN * Math.sin(2 * Math.PI * p)) * INV_TANH_GAIN;
+export function raisedCosineSlotValue(
+  prevVal: number,
+  currVal: number,
+  nextVal: number,
+  slotPhase: number,
+  rampFrac: number
+): number {
+  const halfRamp = 0.5 * Math.min(0.4, Math.max(0, rampFrac));
+  if (halfRamp <= 1e-6) return currVal;
+
+  if (slotPhase < halfRamp) {
+    if (prevVal === currVal) return currVal;
+    const u = 0.5 + 0.5 * (slotPhase / halfRamp); // [0.5, 1.0]
+    const w = 0.5 - 0.5 * Math.cos(Math.PI * u);
+    return prevVal + (currVal - prevVal) * w;
+  }
+  if (slotPhase > 1 - halfRamp) {
+    if (currVal === nextVal) return currVal;
+    const u = 0.5 * ((slotPhase - (1 - halfRamp)) / halfRamp); // [0.0, 0.5]
+    const w = 0.5 - 0.5 * Math.cos(Math.PI * u);
+    return currVal + (nextVal - currVal) * w;
+  }
+  return currVal;
 }
 
 /**
- * Compute the 28-element zone modulation array m[0..27] in [-1, +1]
- * for a given 3-byte slot and timestamp (ms).
+ * Compute the 36-element v5 DBPSK zone modulation array m[0..35] in [-1, +1]
+ * from precomputed periodic DBPSK states at timestamp `timeMs`.
  */
-export function computeZoneModulation(
-  slotBytes: Uint8Array,
+export function computeDbpskZoneModulation(
+  dbpskStates: readonly Int8Array[],
   timeMs: number,
   slotDurationMs = DEFAULT_SLOT_DURATION_MS,
-  _rampMs = DEFAULT_RAMP_MS,
+  rampMs = DEFAULT_RAMP_MS,
   out = new Float32Array(TOTAL_ZONES)
 ): Float32Array {
-  const slotPhase = (((timeMs % slotDurationMs) + slotDurationMs) % slotDurationMs) / slotDurationMs;
-
-  // Pilot zones: orthogonal 2.0 Hz W_1 smooth raised-sine wave (period = 2 * slotDurationMs)
-  const pilotPeriod = slotDurationMs * 2;
-  const pilotPhase = (((timeMs % pilotPeriod) + pilotPeriod) % pilotPeriod) / pilotPeriod;
-  const pilotVal = Math.tanh(TANH_GAIN * Math.sin(2 * Math.PI * pilotPhase)) * INV_TANH_GAIN;
-
-  for (const pZone of PILOT_ZONE_LIST) {
-    out[pZone.id] = pilotVal;
+  const totalStates = dbpskStates.length;
+  if (totalStates === 0) {
+    out.fill(0);
+    return out;
   }
 
-  // 24 data zones: 4.0 Hz W_2 smooth raised-sine wave carrying 3 bytes MSB-first
-  const baseWave = Math.tanh(TANH_GAIN * Math.sin(2 * Math.PI * slotPhase)) * INV_TANH_GAIN;
-  for (const dZone of DATA_ZONE_LIST) {
-    const bitIdx = dZone.dataBitIndex;
-    const byteIdx = bitIdx >> 3;
-    const bitPos = 7 - (bitIdx & 7);
-    const bit = (slotBytes[byteIdx] >> bitPos) & 1;
-    out[dZone.id] = bit === 1 ? baseWave : -baseWave;
+  const rawSlot = Math.floor(timeMs / slotDurationMs);
+  const slotPhase = ((timeMs - rawSlot * slotDurationMs) / slotDurationMs + 1) % 1;
+  const rampFrac = Math.min(0.35, rampMs / Math.max(10, slotDurationMs));
+
+  const currIdx = ((rawSlot % totalStates) + totalStates) % totalStates;
+  const prevIdx = (currIdx - 1 + totalStates) % totalStates;
+  const nextIdx = (currIdx + 1) % totalStates;
+
+  // Outer chiral pilots alternate +1 / -1 on every slot boundary with identical raised-cosine ramp
+  const pilotCurr = (rawSlot & 1) === 0 ? 1 : -1;
+  const pilotVal = raisedCosineSlotValue(-pilotCurr, pilotCurr, -pilotCurr, slotPhase, rampFrac);
+
+  for (let i = 0; i < PILOT_ZONE_LIST.length; i++) {
+    out[PILOT_ZONE_LIST[i].id] = pilotVal;
+  }
+
+  // 32 DBPSK data zones: smooth raised-cosine transitions only when polarity flips (bit === 1)
+  const prevState = dbpskStates[prevIdx];
+  const currState = dbpskStates[currIdx];
+  const nextState = dbpskStates[nextIdx];
+
+  for (let i = 0; i < DATA_ZONES; i++) {
+    const zId = DATA_ZONE_LIST[i].id;
+    out[zId] = raisedCosineSlotValue(
+      prevState[i],
+      currState[i],
+      nextState[i],
+      slotPhase,
+      rampFrac
+    );
   }
 
   return out;
 }
 
 /**
- * Pack 24 hard-decision data bits (MSB-first) into a 3-byte slot.
+ * Pack 32 hard-decision data bits (MSB-first) into a 4-byte slot.
  */
-export function packDataBitsToSlot(bits24: ArrayLike<number>): Uint8Array {
-  const out = new Uint8Array(3);
-  for (let i = 0; i < 24; i++) {
-    if (bits24[i] > 0) {
+export function packDataBitsToSlot(bits32: ArrayLike<number>): Uint8Array {
+  const out = new Uint8Array(4);
+  for (let i = 0; i < DATA_ZONES; i++) {
+    if (bits32[i] > 0) {
       out[i >> 3] |= 1 << (7 - (i & 7));
     }
   }

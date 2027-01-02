@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_SLOT_DURATION_MS } from '../src/core/modem.ts';
+import { DEFAULT_SLOT_DURATION_MS, FAST_60FPS_SLOT_DURATION_MS } from '../src/core/modem.ts';
 import { encodeMessage } from '../src/core/protocol.ts';
-import { ParticleCloudDecoder } from '../src/decoder/cvPipeline.ts';
+import { fitOrbEllipse, OrbEllipse, ParticleCloudDecoder, ROI_SIZE } from '../src/decoder/cvPipeline.ts';
+import { POLAR_HEIGHT, POLAR_WIDTH } from '../src/decoder/glUnwarp.ts';
+import { RING_SPECS } from '../src/core/zones.ts';
 import { OpticalChannelParams, synthesizeCameraFrame } from '../src/simulator/opticalChannel.ts';
 
 function mulberry32(seed: number): () => number {
@@ -21,7 +23,8 @@ async function runOpticalLoopback(
   maxSeconds = 8
 ) {
   const encoded = await encodeMessage(text, 1, true);
-  const decoder = new ParticleCloudDecoder(DEFAULT_SLOT_DURATION_MS);
+  const slotMs = params.slotDurationMs ?? DEFAULT_SLOT_DURATION_MS;
+  const decoder = new ParticleCloudDecoder(slotMs);
   const rng = mulberry32(4242);
 
   const frameDt = 1000 / fps;
@@ -105,5 +108,130 @@ describe('Phase 1 Synthetic Optical Channel Loopback', () => {
     );
     expect(res.totalBlocks).toBeGreaterThan(2);
     expect(res.decodedText).toBe(target);
+  });
+
+  it('decodes 16-byte payload under 60fps fast profile (66.7ms DBPSK) in under 1.0s', async () => {
+    const target = 'QuickStart-v5.0!';
+    expect(new TextEncoder().encode(target).length).toBe(16);
+    const res = await runOpticalLoopback(
+      target,
+      60,
+      {
+        slotDurationMs: FAST_60FPS_SLOT_DURATION_MS,
+        rotationDeg: 215,
+        tiltDeg: 20,
+        tiltAxisDeg: 15,
+        tremorPx: 3.0,
+        noiseSigma: 6,
+        theme: 'light',
+      },
+      4
+    );
+    expect(res.decodedText).toBe(target);
+    expect(res.lockTimeSec).toBeLessThan(1.0);
+  });
+
+  it('decodes cleanly via processPolarFrame using synthetic 120×12 GPU polar-unwarp buffers', async () => {
+    const target = 'PolarPathOK!';
+    const encoded = await encodeMessage(target, 1, true);
+    const slotMs = DEFAULT_SLOT_DURATION_MS;
+    const decoder = new ParticleCloudDecoder(slotMs);
+    const rng = mulberry32(7777);
+
+    // Mirror glUnwarp.ts fragment shader sampling on CPU to verify processPolarFrame parity
+    const synthPolarFromRoi = (rgba: Uint8ClampedArray, e: OrbEllipse): Uint8ClampedArray => {
+      const out = new Uint8ClampedArray(POLAR_WIDTH * POLAR_HEIGHT * 4);
+      const c = Math.cos(e.phi);
+      const s = Math.sin(e.phi);
+      const k = Math.max(-0.5, Math.min(0.5, e.projK ?? 0));
+      const s1k2 = Math.sqrt(Math.max(1e-6, 1 - k * k));
+      const rowsPerRing = POLAR_HEIGHT / 3;
+      const bgLum = e.bgLum ?? 220;
+      const isDarkBg = bgLum < 85;
+
+      for (let rIdx = 0; rIdx < 3; rIdx++) {
+        const rMin = rIdx === 0 ? Math.max(0.08, RING_SPECS[0].rMin + 0.03) : RING_SPECS[rIdx].rMin + 0.03;
+        const rMax = RING_SPECS[rIdx].rMax - 0.03;
+        for (let dr = 0; dr < rowsPerRing; dr++) {
+          const r = rMin + ((dr + 0.5) / rowsPerRing) * (rMax - rMin);
+          const pyOut = rIdx * rowsPerRing + dr;
+          for (let bin = 0; bin < POLAR_WIDTH; bin++) {
+            const theta = ((bin + 0.5) / POLAR_WIDTH) * Math.PI * 2;
+            const u = r * Math.cos(theta);
+            const v = r * Math.sin(theta);
+            const uD = c * u + s * v;
+            const vD = -s * u + c * v;
+            const invDen = 1 / Math.max(0.25, 1 - k * vD);
+            const xe = s1k2 * uD * invDen;
+            const ye = (vD - k) * invDen;
+            const px = Math.round(e.cx + c * (xe * e.a) - s * (ye * e.b));
+            const py = Math.round(e.cy + s * (xe * e.a) + c * (ye * e.b));
+            const dst = (pyOut * POLAR_WIDTH + bin) * 4;
+            if (px < 0 || px >= ROI_SIZE || py < 0 || py >= ROI_SIZE) {
+              out[dst + 3] = 0;
+              continue;
+            }
+            const src = (py * ROI_SIZE + px) * 4;
+            const R = rgba[src];
+            const G = rgba[src + 1];
+            const B = rgba[src + 2];
+            const lum = 0.299 * R + 0.587 * G + 0.114 * B;
+            const chroma = Math.max(R, G, B) - Math.min(R, G, B);
+            const clippedGlare =
+              (R >= 253 && G >= 253 && B >= 253) ||
+              (!isDarkBg && lum > Math.max(226, bgLum * 0.93) && chroma < 16);
+            if (clippedGlare) {
+              out[dst + 3] = 0;
+              continue;
+            }
+            const sig = Math.max(-1, Math.min(1, (R - G) / (R + G + 24)));
+            const u16 = Math.round(Math.max(0, Math.min(65535, (sig * 0.5 + 0.5) * 65535)));
+            out[dst] = (u16 >> 8) & 0xff;
+            out[dst + 1] = u16 & 0xff;
+            out[dst + 2] = 0;
+            out[dst + 3] = 255;
+          }
+        }
+      }
+      return out;
+    };
+
+    const frameDt = 1000 / 30;
+    let lastEllipse: OrbEllipse | null = null;
+    let decodedText: string | null = null;
+    let polarFramesUsed = 0;
+
+    for (let f = 0; f < 150; f++) {
+      const timeMs = 137 + f * frameDt;
+      const rgba = synthesizeCameraFrame(
+        encoded,
+        timeMs,
+        { rotationDeg: 110, tiltDeg: 25, tiltAxisDeg: 30, tremorPx: 2.0, noiseSigma: 5, theme: 'light' },
+        rng
+      );
+
+      let tel;
+      if (lastEllipse !== null && f % 6 !== 0) {
+        const polar = synthPolarFromRoi(rgba, lastEllipse);
+        tel = await decoder.processPolarFrame(polar, timeMs, lastEllipse);
+        polarFramesUsed++;
+      } else {
+        tel = await decoder.processFrame(rgba, timeMs);
+      }
+      if (tel.ellipse.valid) {
+        lastEllipse = tel.ellipse;
+      } else {
+        const fallback = fitOrbEllipse(rgba, ROI_SIZE);
+        if (fallback.valid) lastEllipse = fallback;
+      }
+
+      if (tel.assembler.complete && tel.assembler.text !== null) {
+        decodedText = tel.assembler.text;
+        break;
+      }
+    }
+
+    expect(polarFramesUsed).toBeGreaterThan(15);
+    expect(decodedText).toBe(target);
   });
 });

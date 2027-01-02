@@ -1,7 +1,8 @@
 import { DEFAULT_SLOT_DURATION_MS } from './core/modem.ts';
 import { EncodedMessage, encodeMessage } from './core/protocol.ts';
 import { PILOT_ZONE_LIST, ZONES } from './core/zones.ts';
-import { FrameTelemetry, ParticleCloudDecoder, ROI_SIZE } from './decoder/cvPipeline.ts';
+import { FrameTelemetry, OrbEllipse, ParticleCloudDecoder, ROI_SIZE } from './decoder/cvPipeline.ts';
+import { GpuPolarUnwarper } from './decoder/glUnwarp.ts';
 import { ParticleOrbRenderer } from './renderer/particleOrb.ts';
 import { synthesizeCameraFrame } from './simulator/opticalChannel.ts';
 
@@ -25,6 +26,13 @@ tabButtons.forEach((btn) => {
     panels.forEach((p) => {
       p.classList.toggle('active', p.id === `panel-${target}`);
     });
+    if (orbRenderer) {
+      if (target === 'emit') {
+        startOrbRenderer();
+      } else {
+        orbRenderer.stop();
+      }
+    }
   });
 });
 
@@ -62,11 +70,20 @@ async function updateEncodedMessage() {
     const compTag = activeEncoded.compressed ? ' (deflate圧縮)' : '';
     statBytes.textContent = `${activeEncoded.rawByteLength} B → ${activeEncoded.encodedByteLength} B${compTag}`;
     statBlocks.textContent = `${activeEncoded.totalBlocks} ブロック`;
-    const etaSec = (activeEncoded.totalBlocks * 8 * DEFAULT_SLOT_DURATION_MS) / 1000;
+    const etaSec = (activeEncoded.slots.length * DEFAULT_SLOT_DURATION_MS) / 1000;
     statEta.textContent = `推定 ${etaSec.toFixed(1)} 秒`;
   } catch (err) {
     statBytes.textContent = err instanceof Error ? err.message : 'エンコードエラー';
   }
+}
+
+function startOrbRenderer() {
+  orbRenderer?.start((nowMs) => {
+    const info = orbRenderer!.getCurrentSlotInfo(nowMs);
+    if (info.totalBlocks > 0) {
+      statCarousel.textContent = `Block ${info.blockIndex + 1} / ${info.totalBlocks}`;
+    }
+  });
 }
 
 try {
@@ -78,12 +95,7 @@ try {
     reducedMotion: osReduced,
   });
 
-  orbRenderer.start((nowMs) => {
-    const info = orbRenderer!.getCurrentSlotInfo(nowMs);
-    if (info.totalBlocks > 0) {
-      statCarousel.textContent = `Block ${info.blockIndex + 1} / ${info.totalBlocks}`;
-    }
-  });
+  startOrbRenderer();
 } catch (err) {
   emitStage.innerHTML = `<p style="color:#ff3b30">WebGL2初期化に失敗しました: ${String(err)}</p>`;
 }
@@ -138,7 +150,7 @@ function drawDebugHud(
   ctx.ellipse(e.cx * sx, e.cy * sy, e.a * sx, e.b * sy, e.phi, 0, Math.PI * 2);
   ctx.stroke();
 
-  // Draw 28 zone temporal difference dots
+  // Draw 36 zone temporal difference dots
   const c = Math.cos(e.phi);
   const s = Math.sin(e.phi);
   const m00 = c * c * e.a + s * s * e.b;
@@ -188,11 +200,12 @@ function drawDebugHud(
 }
 
 // --- TAB 2: WEBRTC CAMERA SCANNER ---
+const viewfinderWrap = document.getElementById('viewfinder-wrap') as HTMLDivElement;
 const scanVideo = document.getElementById('scan-video') as HTMLVideoElement;
 const scanOverlay = document.getElementById('scan-overlay') as HTMLCanvasElement;
 const scanOverlayCtx = scanOverlay.getContext('2d')!;
 const scanProgressArc = document.getElementById('scan-progress-arc') as unknown as SVGCircleElement;
-const scanHint = document.getElementById('scan-hint') as HTMLDivElement;
+const scanHint = document.getElementById('scan-hint') as HTMLParagraphElement;
 
 const btnStartScan = document.getElementById('btn-start-scan') as HTMLButtonElement;
 const btnStopScan = document.getElementById('btn-stop-scan') as HTMLButtonElement;
@@ -217,8 +230,15 @@ const roiCtx = roiCanvas.getContext('2d', { willReadFrequently: true })!;
 
 let scanStream: MediaStream | null = null;
 let scanWorker: Worker | null = null;
+let gpuUnwarper: GpuPolarUnwarper | null = null;
+let lastValidEllipse: OrbEllipse | null = null;
+let polarFrameCounter = 0;
+let lastPresentedFrames = -1;
+let scanRvfcId: number | null = null;
+let scanRafId: number | null = null;
 let scanBusy = false;
 let scanActive = false;
+let scanCompleted = false;
 let lastDecodedText = '';
 
 function updateScanUi(tel: FrameTelemetry) {
@@ -256,7 +276,10 @@ function updateScanUi(tel: FrameTelemetry) {
   });
 
   if (tel.assembler.complete && tel.assembler.text !== null) {
+    scanCompleted = true;
     lastDecodedText = tel.assembler.text;
+    viewfinderWrap.classList.remove('locking');
+    viewfinderWrap.classList.add('done');
     scanStatusBadge.textContent = '復号完了';
     scanStatusBadge.className = 'status-badge done';
     scanHint.textContent = '読み取り完了！';
@@ -271,10 +294,13 @@ function updateScanUi(tel: FrameTelemetry) {
       btnOpenUrl.classList.add('disabled');
     }
   } else if (tel.ellipse.tiltWarning) {
+    viewfinderWrap.classList.remove('locking', 'done');
     scanStatusBadge.textContent = '傾き注意';
     scanStatusBadge.className = 'status-badge';
     scanHint.textContent = '画面に対してもう少し正面に近づけてください';
   } else if (tel.pilotLocked) {
+    viewfinderWrap.classList.remove('done');
+    viewfinderWrap.classList.add('locking');
     scanStatusBadge.textContent = '受信中';
     scanStatusBadge.className = 'status-badge locked';
     scanHint.textContent =
@@ -282,39 +308,105 @@ function updateScanUi(tel: FrameTelemetry) {
         ? `受信中 (${tel.assembler.receivedCount}/${tel.assembler.totalBlocks}) — そのまま動かさずにお待ちください`
         : 'パイロットロック完了 — 復号中...';
   } else if (tel.ellipse.valid) {
+    viewfinderWrap.classList.remove('locking', 'done');
     scanStatusBadge.textContent = 'クラウド検出';
     scanStatusBadge.className = 'status-badge';
     scanHint.textContent = 'パイロット同期中...（距離 20〜30cm）';
+  } else {
+    viewfinderWrap.classList.remove('locking', 'done');
+    scanStatusBadge.textContent = 'スキャン中';
+    scanStatusBadge.className = 'status-badge';
+    scanHint.textContent = 'パターンを円の中に合わせてください（距離 20〜30cm）';
   }
 }
 
-function captureAndDispatchFrame(nowMs: number) {
-  if (!scanActive || !scanWorker) return;
-  if (!scanBusy && scanVideo.readyState >= 2 && scanVideo.videoWidth > 0) {
-    const vw = scanVideo.videoWidth;
-    const vh = scanVideo.videoHeight;
-    const side = Math.min(vw, vh);
-    const sx = (vw - side) * 0.5;
-    const sy = (vh - side) * 0.5;
+interface VideoFrameMeta {
+  presentationTime?: number;
+  captureTime?: number;
+  mediaTime: number;
+  presentedFrames?: number;
+}
 
-    roiCtx.drawImage(scanVideo, sx, sy, side, side, 0, 0, ROI_SIZE, ROI_SIZE);
-    const imgData = roiCtx.getImageData(0, 0, ROI_SIZE, ROI_SIZE);
-    scanBusy = true;
-    scanWorker.postMessage(
-      { type: 'frame', buffer: imgData.data.buffer, timeMs: nowMs, size: ROI_SIZE },
-      [imgData.data.buffer]
-    );
-  }
-
+function scheduleNextVideoFrame() {
+  if (!scanActive) return;
   if ('requestVideoFrameCallback' in HTMLVideoElement.prototype) {
-    (
+    scanRvfcId = (
       scanVideo as HTMLVideoElement & {
-        requestVideoFrameCallback: (cb: (now: number, meta: { mediaTime: number }) => void) => number;
+        requestVideoFrameCallback: (cb: (now: number, meta: VideoFrameMeta) => void) => number;
       }
-    ).requestVideoFrameCallback((now) => captureAndDispatchFrame(now));
+    ).requestVideoFrameCallback((now, frameMeta) => {
+      scanRvfcId = null;
+      captureAndDispatchFrame(now, frameMeta);
+    });
   } else {
-    requestAnimationFrame((now) => captureAndDispatchFrame(now));
+    scanRafId = requestAnimationFrame((now) => {
+      scanRafId = null;
+      captureAndDispatchFrame(now);
+    });
   }
+}
+
+function captureAndDispatchFrame(nowMs: number, meta?: VideoFrameMeta) {
+  if (!scanActive || !scanWorker) return;
+
+  // Prefer positive hardware captureTime / presentationTime from rVFC (never VOD mediaTime or 0)
+  const frameTimeMs =
+    meta?.captureTime && meta.captureTime > 0
+      ? meta.captureTime
+      : meta?.presentationTime && meta.presentationTime > 0
+        ? meta.presentationTime
+        : nowMs;
+  if (meta?.presentedFrames !== undefined) {
+    if (lastPresentedFrames >= 0 && meta.presentedFrames - lastPresentedFrames > 2) {
+      // Explicit dropped-frame burst detected; force a fresh ellipse sync next frame
+      polarFrameCounter = 0;
+    }
+    lastPresentedFrames = meta.presentedFrames;
+  }
+
+  if (!scanCompleted && !scanBusy && scanVideo.readyState >= 2 && scanVideo.videoWidth > 0) {
+    // Use zero-stall GPU 120×12 polar unwarp FBO on 5 of 6 frames once ellipse is locked;
+    // refresh 128×128 ellipse geometry every 6th frame (or when unlocked / fallback).
+    // Note: lastValidEllipse already carries the worker KF-predicted geometry (cx, cy, rx, ry, angle, projK).
+    const useGpuPolar = gpuUnwarper !== null && lastValidEllipse !== null && polarFrameCounter % 6 !== 0;
+    polarFrameCounter++;
+
+    if (useGpuPolar) {
+      const polar = gpuUnwarper!.capturePolarFrame(scanVideo, frameTimeMs, lastValidEllipse!, ROI_SIZE);
+      if (polar) {
+        scanBusy = true;
+        scanWorker.postMessage(
+          {
+            type: 'polarFrame',
+            buffer: polar.polarRgba.buffer,
+            timeMs: polar.timeMs,
+            ellipse: polar.ellipse,
+          },
+          [polar.polarRgba.buffer]
+        );
+      }
+    } else {
+      // Discard any 1-frame-delayed PBO slot before dispatching a 0-latency ROI frame
+      // to guarantee strictly monotonic timestamps into the decoder worker.
+      gpuUnwarper?.resetPbo();
+
+      const vw = scanVideo.videoWidth;
+      const vh = scanVideo.videoHeight;
+      const side = Math.min(vw, vh);
+      const sx = (vw - side) * 0.5;
+      const sy = (vh - side) * 0.5;
+
+      roiCtx.drawImage(scanVideo, sx, sy, side, side, 0, 0, ROI_SIZE, ROI_SIZE);
+      const imgData = roiCtx.getImageData(0, 0, ROI_SIZE, ROI_SIZE);
+      scanBusy = true;
+      scanWorker.postMessage(
+        { type: 'frame', buffer: imgData.data.buffer, timeMs: frameTimeMs, size: ROI_SIZE },
+        [imgData.data.buffer]
+      );
+    }
+  }
+
+  scheduleNextVideoFrame();
 }
 
 btnStartScan.addEventListener('click', async () => {
@@ -332,44 +424,105 @@ btnStartScan.addEventListener('click', async () => {
     await scanVideo.play();
 
     scanWorker?.terminate();
-    scanWorker = new Worker(new URL('./decoder/worker.ts', import.meta.url), { type: 'module' });
-    scanWorker.postMessage({ type: 'init', slotDurationMs: DEFAULT_SLOT_DURATION_MS });
-    scanWorker.onmessage = (ev: MessageEvent<{ type: string; telemetry: FrameTelemetry }>) => {
+    const worker = new Worker(new URL('./decoder/worker.ts', import.meta.url), { type: 'module' });
+    scanWorker = worker;
+    scanBusy = false;
+    scanCompleted = false;
+    worker.postMessage({ type: 'init', slotDurationMs: DEFAULT_SLOT_DURATION_MS });
+    worker.onmessage = (ev: MessageEvent<{ type: string; telemetry: FrameTelemetry }>) => {
+      if (worker !== scanWorker) return;
       scanBusy = false;
       if (ev.data.type === 'telemetry') {
+        if (ev.data.telemetry.ellipse.valid) {
+          lastValidEllipse = ev.data.telemetry.ellipse;
+        } else {
+          lastValidEllipse = null;
+          gpuUnwarper?.resetPbo();
+        }
         updateScanUi(ev.data.telemetry);
       }
     };
+
+    if (!gpuUnwarper) {
+      try {
+        gpuUnwarper = new GpuPolarUnwarper();
+      } catch {
+        gpuUnwarper = null;
+      }
+    } else {
+      gpuUnwarper.resetPbo();
+    }
+    lastValidEllipse = null;
+    polarFrameCounter = 0;
+    lastPresentedFrames = -1;
 
     scanActive = true;
     btnStartScan.disabled = true;
     btnStopScan.disabled = false;
     scanStatusBadge.textContent = 'スキャン中';
-    captureAndDispatchFrame(performance.now());
+    scheduleNextVideoFrame();
   } catch (err) {
+    scanStream?.getTracks().forEach((t) => t.stop());
+    scanStream = null;
+    scanVideo.srcObject = null;
     scanHint.textContent = `カメラ起動エラー（HTTPS環境が必要です）: ${String(err)}`;
   }
 });
 
 function stopCamera() {
   scanActive = false;
+  scanBusy = false;
+  scanCompleted = false;
+  if (scanRvfcId !== null && 'cancelVideoFrameCallback' in HTMLVideoElement.prototype) {
+    (
+      scanVideo as HTMLVideoElement & { cancelVideoFrameCallback: (id: number) => void }
+    ).cancelVideoFrameCallback(scanRvfcId);
+    scanRvfcId = null;
+  }
+  if (scanRafId !== null) {
+    cancelAnimationFrame(scanRafId);
+    scanRafId = null;
+  }
   scanStream?.getTracks().forEach((t) => t.stop());
   scanStream = null;
   scanVideo.srcObject = null;
   scanWorker?.terminate();
   scanWorker = null;
+  gpuUnwarper?.destroy();
+  gpuUnwarper = null;
+  lastValidEllipse = null;
+  polarFrameCounter = 0;
+  lastPresentedFrames = -1;
   btnStartScan.disabled = false;
   btnStopScan.disabled = true;
+  viewfinderWrap.classList.remove('locking', 'done');
   scanStatusBadge.textContent = '停止';
   scanStatusBadge.className = 'status-badge';
 }
 
 btnStopScan.addEventListener('click', stopCamera);
+window.addEventListener('pagehide', () => {
+  if (scanActive) stopCamera();
+});
 
 btnResetScan.addEventListener('click', () => {
+  scanCompleted = false;
+  lastDecodedText = '';
+  lastValidEllipse = null;
+  polarFrameCounter = 0;
+  lastPresentedFrames = -1;
+  gpuUnwarper?.resetPbo();
   scanWorker?.postMessage({ type: 'reset' });
+  viewfinderWrap.classList.remove('locking', 'done');
+  scanOverlayCtx.clearRect(0, 0, scanOverlay.width, scanOverlay.height);
   scanProgressArc.style.strokeDashoffset = '641';
+  scanProgressArc.style.stroke = '#0a84ff';
   scanBlockPills.innerHTML = '';
+  telRot.textContent = '--°';
+  telSnr.textContent = '0.0';
+  telBlocks.textContent = '0 / 0';
+  telRs.textContent = '0 B';
+  scanHint.textContent = 'パターンを円の中に合わせてください（距離 20〜30cm）';
   scanOutput.textContent = 'ここに読み取ったテキストが表示されます';
   btnCopyResult.disabled = true;
   btnOpenUrl.classList.add('disabled');
@@ -423,6 +576,7 @@ bindVal(simNight, 'val-sim-night', (v) => `${v}%`);
 bindVal(simGlare, 'val-sim-glare', (v) => `${v}%`);
 
 let simRunning = false;
+let simBusy = false;
 let simTimer: number | null = null;
 let simStartMs = 0;
 let simClockMs = 137;
@@ -456,42 +610,48 @@ btnSimToggle.addEventListener('click', () => {
   simStatus.textContent = '実行中';
   simStatus.className = 'status-badge locked';
 
-  // Step at simulated 30fps (33.33 ms)
+  // Step at simulated 30fps (33.33 ms) with re-entrancy guard
   simTimer = window.setInterval(async () => {
-    if (!activeEncoded || !simRunning) return;
-    simClockMs += 1000 / 30;
+    if (!activeEncoded || !simRunning || simBusy) return;
+    simBusy = true;
+    try {
+      simClockMs += 1000 / 30;
 
-    const rgba = synthesizeCameraFrame(activeEncoded, simClockMs, {
-      rotationDeg: Number(simRot.value),
-      tiltDeg: Number(simTilt.value),
-      tremorPx: Number(simTremor.value) / 10,
-      noiseSigma: Number(simNoise.value),
-      nightShift: Number(simNight.value) / 100,
-      glareIntensity: Number(simGlare.value) / 100,
-      chromaDepth: Number(optChroma.value) / 100,
-      lumAssist: Number(optLum.value) / 1000,
-      theme: optTheme.value === 'dark' ? 'dark' : 'light',
-    });
+      const rgba = synthesizeCameraFrame(activeEncoded, simClockMs, {
+        slotDurationMs: DEFAULT_SLOT_DURATION_MS,
+        rotationDeg: Number(simRot.value),
+        tiltDeg: Number(simTilt.value),
+        tremorPx: Number(simTremor.value) / 10,
+        noiseSigma: Number(simNoise.value),
+        nightShift: Number(simNight.value) / 100,
+        glareIntensity: Number(simGlare.value) / 100,
+        chromaDepth: Number(optChroma.value) / 100,
+        lumAssist: Number(optLum.value) / 1000,
+        theme: optTheme.value === 'dark' ? 'dark' : 'light',
+      });
 
-    const imgData = new ImageData(new Uint8ClampedArray(rgba), ROI_SIZE, ROI_SIZE);
-    simCamCtx.putImageData(imgData, 0, 0);
+      const imgData = new ImageData(new Uint8ClampedArray(rgba), ROI_SIZE, ROI_SIZE);
+      simCamCtx.putImageData(imgData, 0, 0);
 
-    const tel = await simDecoder.processFrame(rgba, simClockMs);
+      const tel = await simDecoder.processFrame(rgba, simClockMs);
 
-    // Draw dark canvas + B-G heatmap HUD
-    simHudCtx.fillStyle = '#0c0f18';
-    simHudCtx.fillRect(0, 0, ROI_SIZE, ROI_SIZE);
-    drawDebugHud(simHudCtx, ROI_SIZE, ROI_SIZE, tel, false);
+      // Draw dark canvas + B-G heatmap HUD
+      simHudCtx.fillStyle = '#0c0f18';
+      simHudCtx.fillRect(0, 0, ROI_SIZE, ROI_SIZE);
+      drawDebugHud(simHudCtx, ROI_SIZE, ROI_SIZE, tel, false);
 
-    simTelRot.textContent = tel.pilotLocked ? `${tel.rotationDeg.toFixed(0)}°` : '--°';
-    simTelSnr.textContent = tel.pilotSnr.toFixed(2);
-    simTelBlocks.textContent = `${tel.assembler.receivedCount} / ${tel.assembler.totalBlocks}`;
-    simTelTime.textContent = `${((performance.now() - simStartMs) / 1000).toFixed(1)}s`;
+      simTelRot.textContent = tel.pilotLocked ? `${tel.rotationDeg.toFixed(0)}°` : '--°';
+      simTelSnr.textContent = tel.pilotSnr.toFixed(2);
+      simTelBlocks.textContent = `${tel.assembler.receivedCount} / ${tel.assembler.totalBlocks}`;
+      simTelTime.textContent = `${((performance.now() - simStartMs) / 1000).toFixed(1)}s`;
 
-    if (tel.assembler.complete && tel.assembler.text !== null) {
-      simOutput.textContent = tel.assembler.text;
-      simStatus.textContent = '復号完了！';
-      simStatus.className = 'status-badge done';
+      if (tel.assembler.complete && tel.assembler.text !== null) {
+        simOutput.textContent = tel.assembler.text;
+        simStatus.textContent = '復号完了！';
+        simStatus.className = 'status-badge done';
+      }
+    } finally {
+      simBusy = false;
     }
   }, 33);
 });
