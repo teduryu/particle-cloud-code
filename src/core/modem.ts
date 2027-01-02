@@ -25,13 +25,13 @@ export const FAST_60FPS_SLOT_DURATION_MS = 66.7; // 15.0 slots/sec (7.5 Hz pilot
 export const CONSERVATIVE_SLOT_DURATION_MS = 125; // 8.0 slots/sec fallback
 export const DEFAULT_RAMP_MS = 16.7; // Smooth C^1 raised-cosine transition across slot boundaries
 
-// Audited v5.2 luminance-assisted Apple Blue MID pair (#5A82F8 <-> #00CCFF, dY_srgb = +0.134, +34% Dark+NS ink, 4:2:0-immune luma+chroma)
-export const COLOR_BLUE_RGB = [0x5a / 255, 0x82 / 255, 0xf8 / 255] as const;
-export const COLOR_CYAN_RGB = [0x00 / 255, 0xcc / 255, 0xff / 255] as const;
+// Audited v5.0 iso-luminant Apple Sky-Blue MID pair (#83AEFC <-> #2BB9FB, ΔY = +0.0005, ΔL* = +0.035, zero visible flicker)
+export const COLOR_BLUE_RGB = [0x83 / 255, 0xae / 255, 0xfc / 255] as const;
+export const COLOR_CYAN_RGB = [0x2b / 255, 0xb9 / 255, 0xfb / 255] as const;
 
-// Audited v5.2 luminance-assisted Apple Blue DEEP pair (#5068EE <-> #00A6FA, dY_srgb = +0.111)
-export const COLOR_DEEP_BLUE_RGB = [0x50 / 255, 0x68 / 255, 0xee / 255] as const;
-export const COLOR_DEEP_CYAN_RGB = [0x00 / 255, 0xa6 / 255, 0xfa / 255] as const;
+// Audited v5.0 iso-luminant Apple Cobalt DEEP pair (#6081F3 <-> #008AF3, ΔY = -0.0001, ΔL* = -0.010, seamless crests)
+export const COLOR_DEEP_BLUE_RGB = [0x60 / 255, 0x81 / 255, 0xf3 / 255] as const;
+export const COLOR_DEEP_CYAN_RGB = [0x00 / 255, 0x8a / 255, 0xf3 / 255] as const;
 
 /**
  * Smooth C^1 raised-cosine transition between prevVal, currVal, nextVal over slotPhase in [0, 1).

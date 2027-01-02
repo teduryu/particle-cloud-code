@@ -705,8 +705,8 @@ export class ParticleCloudDecoder {
     const r0Max = RING_SPECS[0].rMax - 0.03;
     const r1Min = RING_SPECS[1].rMin + 0.03;
     const r1Max = RING_SPECS[1].rMax - 0.03;
-    const r2Min = RING_SPECS[2].rMin + 0.02;
-    const r2Max = RING_SPECS[2].rMax - 0.07;
+    const r2Min = RING_SPECS[2].rMin + 0.03;
+    const r2Max = RING_SPECS[2].rMax - 0.03;
     const binScale = PILOT_BINS / (2 * Math.PI);
 
     const bgLum = e.bgLum ?? 220;
@@ -766,10 +766,9 @@ export class ParticleCloudDecoder {
         // Reject unmodulated powdery background gaps so sparse outer-ring bins never lock onto white/gray bg
         if (evalPixelInkWeight(rC, gC, bC, bgR, bgG, bgB, bgLum, isDarkBg) <= 0) continue;
 
-        // 4:2:0-immune hybrid opponent-chroma + full-res luma carrier (matches glUnwarp.ts)
-        const denom = Math.max(48, rC + gC + bC);
-        const lumNorm = lum / 255;
-        const chromaSig = Math.max(-1, Math.min(1, (rC - gC) / denom - 0.55 * (lumNorm - 0.5)));
+        // B-free exposure-invariant opponent chroma (2.20x-2.93x carrier gain on v5.0 Apple colors, matches glUnwarp.ts)
+        const denom = Math.max(72, rC + gC + 0.35 * bC);
+        const chromaSig = Math.max(-1, Math.min(1, (rC - gC) / denom));
 
         const cnt = this.binValidCounts[flatBin];
         if (cnt < MAX_SAMPLES_PER_BIN) {
@@ -980,7 +979,8 @@ export class ParticleCloudDecoder {
           this.zoneDcFlipCount[z] = 0;
         }
         const dcZ = this.zoneDcEma[z];
-        const ampScale = Math.max(pilotAmp, 0.004);
+        const zoneAmp = this.zoneExtInit[z] ? Math.max(0.5 * pilotAmp, 0.5 * this.zoneMaxEma[z]) : pilotAmp;
+        const ampScale = Math.max(zoneAmp, 0.004);
         const rawCoh = -((currVal - dcZ) * (prevVal - dcZ)) / ampScale;
         const cap = 2.5 * ampScale;
         this.dataCohLlr[i] = Math.max(-cap, Math.min(cap, rawCoh));
@@ -1589,8 +1589,9 @@ export class ParticleCloudDecoder {
     ellipse.trueCx = this.trueCtrOut[0];
     ellipse.trueCy = this.trueCtrOut[1];
 
-    // Frame-rate-invariant rotation power EMA (~200 ms time constant across 24-60 fps)
-    const rotAlpha = 1 - Math.exp(-frameDtMs / 200);
+    // Two-stage frame-rate-invariant rotation EMA: fast acquisition (110 ms) before lock, smooth tracking (240 ms) after lock
+    const rotTauMs = this.pilotLocked ? 240 : 110;
+    const rotAlpha = 1 - Math.exp(-frameDtMs / rotTauMs);
     const rotKeep = 1.0 - rotAlpha;
     for (let shift = 0; shift < PILOT_BINS; shift++) {
       const d = this.rawDots[shift];
