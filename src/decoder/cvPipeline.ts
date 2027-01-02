@@ -998,16 +998,16 @@ export class ParticleCloudDecoder {
         }
         this.dataGlareScale[i] = glareScale;
 
-        // Bounded, non-ratcheting envelope tracker (allows denser inner rings up to 4*pilotAmp without false 0->1 flips)
-        const clampedObs = Math.max(0.80 * pilotAmp, Math.min(4.00 * pilotAmp, diffMag));
+        // Bounded, balanced envelope tracker (prevents high-side ratcheting on attenuated real-device zones)
+        const clampedObs = Math.max(0.65 * pilotAmp, Math.min(4.00 * pilotAmp, diffMag));
         if (!this.zoneExtInit[z]) {
-          this.zoneMaxEma[z] = 2 * pilotAmp;
+          this.zoneMaxEma[z] = 1.75 * pilotAmp;
           this.zoneExtInit[z] = 1;
         } else if (diffMag > this.zoneMaxEma[z]) {
-          this.zoneMaxEma[z] = 0.82 * this.zoneMaxEma[z] + 0.18 * clampedObs;
+          this.zoneMaxEma[z] = 0.85 * this.zoneMaxEma[z] + 0.15 * clampedObs;
         } else {
-          const target = Math.max(clampedObs, 1.05 * pilotAmp);
-          this.zoneMaxEma[z] = 0.98 * this.zoneMaxEma[z] + 0.02 * target;
+          const target = Math.max(clampedObs, 0.80 * pilotAmp);
+          this.zoneMaxEma[z] = 0.96 * this.zoneMaxEma[z] + 0.04 * target;
         }
 
         if (glareScale >= 0.25) {
@@ -1049,7 +1049,7 @@ export class ParticleCloudDecoder {
           bestMeanHi = meanHi;
         }
       }
-      if (bestK >= 0 && bestMeanHi > pilotAmp * 0.45 && bestMeanHi > bestMeanLo * 1.8) {
+      if (bestK >= 0 && bestMeanHi > pilotAmp * 0.40 && bestMeanHi > bestMeanLo * 1.60) {
         otsuMid = 0.5 * (bestMeanLo + bestMeanHi);
         useOtsu = true;
       }
@@ -1064,9 +1064,9 @@ export class ParticleCloudDecoder {
         const diffMag = this.dataDiffMag[i];
         const glareScale = this.dataGlareScale[i];
         const emaHalf = 0.5 * this.zoneMaxEma[z];
-        const rawHalf = useOtsu ? 0.30 * otsuMid + 0.70 * emaHalf : emaHalf;
+        const rawHalf = useOtsu ? 0.45 * otsuMid + 0.55 * emaHalf : emaHalf;
         const localHalfStep = Math.max(
-          pilotAmp * 0.35,
+          pilotAmp * 0.30,
           Math.min(pilotAmp * 2.40, rawHalf)
         );
         const envLlr = diffMag - localHalfStep;
@@ -1688,7 +1688,7 @@ export class ParticleCloudDecoder {
       }
 
       // Update per-zone DC midpoint ONLY once per slot on genuine polarity flips (cancels +/-A identically)
-      const flipThresh = Math.max(0.004, this.pilotAmpEma) * 0.85;
+      const flipThresh = Math.max(0.003, this.pilotAmpEma * 0.65);
       for (let i = 0; i < DATA_ZONES; i++) {
         if (this.dataValidRatio[i] >= 0.12 && this.dataGlareScale[i] >= 0.25 && this.dataDiffMag[i] > flipThresh) {
           const z = DATA_ZONE_LIST[i].id;

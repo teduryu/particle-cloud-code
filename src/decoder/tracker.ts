@@ -221,8 +221,10 @@ export class GeometryKalmanTracker {
     if (d1 < d0) {
       candPhi += Math.PI;
     }
-    const ecc = 1 - Math.min(1, this.b / Math.max(1, this.a));
-    if (this.prevEcc <= 0.06 && ecc > 0.06 && this.projKConfidence < 0.5) {
+    const prevEccBefore = this.prevEcc;
+    const aspectRatio = this.b / Math.max(1, this.a);
+    const ecc = 1 - Math.min(1, aspectRatio);
+    if (prevEccBefore <= 0.06 && ecc > 0.06 && this.projKConfidence < 0.5) {
       // Flat -> tilted transition: snap directly to true tilt axis instead of blending from noise
       this.phi = ((candPhi % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
     } else {
@@ -231,13 +233,23 @@ export class GeometryKalmanTracker {
     }
     this.prevEcc = ecc;
 
-    // Gently decay projK toward 0 if ellipse becomes nearly circular (flat fronto-parallel view)
-    const maxPhysK = Math.min(0.45, Math.sqrt(Math.max(0, 1 - (this.b / Math.max(1, this.a)) ** 2)) * 0.85 + 0.06);
-    if (Math.abs(this.projK) > maxPhysK) {
-      this.projK = Math.sign(this.projK) * (0.85 * Math.abs(this.projK) + 0.15 * maxPhysK);
+    // Match Stage-B physical projK bound and relax lock confidence on large tilt transitions
+    // (e.g. raising phone from AR=0.74 to steady AR=0.94) while preserving genuine 12°-20° foreshortening.
+    if (aspectRatio >= 0.985) {
+      this.projK *= 0.75;
+      if (Math.abs(this.projK) < 0.01) this.projK = 0;
+      this.projKConfidence = Math.max(0, this.projKConfidence - 0.20);
+    } else {
+      const sinTilt = Math.sqrt(Math.max(0, 1 - aspectRatio * aspectRatio));
+      const maxPhysK = Math.min(0.35, sinTilt * 0.55);
+      if (Math.abs(this.projK) > maxPhysK) {
+        this.projK = Math.sign(this.projK) * (0.75 * Math.abs(this.projK) + 0.25 * maxPhysK);
+      }
+      if (Math.abs(ecc - prevEccBefore) > 0.06) {
+        this.projKConfidence = Math.min(this.projKConfidence, 0.35);
+      }
     }
 
-    const aspectRatio = this.b / Math.max(1, this.a);
     return this.fillOut(meas, aspectRatio);
   }
 
