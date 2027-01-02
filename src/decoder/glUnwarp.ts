@@ -48,15 +48,17 @@ uniform vec4 uEllipseNorm;
 uniform float uPhi;
 // Signed projective boost k along ellipse minor axis (0 = affine)
 uniform float uProjK;
-// Dark-mode flag (0 or 1) for crushed-shadow rejection
+// Dark-mode flag (0 or 1) & normalized background luminance for soft-glare parity with CPU path
 uniform float uIsDarkBg;
+uniform float uBgLum;
 out vec4 fragColor;
 
 const float TWO_PI = 6.28318530718;
+const float BIN_ANG_STEP = TWO_PI / 120.0;
 
 void main() {
-  // Bin index in [0..71], radial row in [0..11]
-  float theta = vUv.x * TWO_PI;
+  // Bin index in [0..119], radial row in [0..11]
+  float thetaBase = vUv.x * TWO_PI;
   float rowF = clamp(floor(vUv.y * 12.0), 0.0, 11.0);
   float ringIdx = floor(rowF / 4.0);
   float subRow = (mod(rowF, 4.0) + 0.5) * 0.25; // 0.125, 0.375, 0.625, 0.875
@@ -64,56 +66,76 @@ void main() {
   // Ring radial bounds matching v5 zones.ts [0..0.36, 0.36..0.66, 0.66..0.96] (with 0.03 margin)
   float rMin = ringIdx < 0.5 ? 0.08 : (ringIdx < 1.5 ? 0.39 : 0.69);
   float rMax = ringIdx < 0.5 ? 0.33 : (ringIdx < 1.5 ? 0.63 : 0.93);
-  float r = mix(rMin, rMax, subRow);
+  float rBase = mix(rMin, rMax, subRow);
+  float rStep = (rMax - rMin) * 0.25;
 
-  // Canonical unit-disk coordinates (u, v)
-  float u = r * cos(theta);
-  float v = r * sin(theta);
-
-  // Forward projective homography: R(phi) * diag(a, b) * Proj(uProjK) * R(-phi)
   float c = cos(uPhi);
   float s = sin(uPhi);
-  float uD = c * u + s * v;
-  float vD = -s * u + c * v;
-
   float k = clamp(uProjK, -0.5, 0.5);
   float s1k2 = sqrt(max(1e-6, 1.0 - k * k));
-  float invDen = 1.0 / max(0.2, 1.0 - k * vD);
-  float xe = s1k2 * uD * invDen;
-  float ye = (vD - k) * invDen;
+  float softGlareLum = max(0.886, uBgLum * 0.93);
 
-  float lx = uEllipseNorm.z * xe;
-  float ly = uEllipseNorm.w * ye;
-  vec2 roiUv = uEllipseNorm.xy + vec2(c * lx - s * ly, s * lx + c * ly);
-  if (roiUv.x < 0.0 || roiUv.x > 1.0 || roiUv.y < 0.0 || roiUv.y > 1.0) {
+  // 3x3 polar area-averaging (9 taps/texel = 36 taps/angular bin) eliminates 1080p granular
+  // particle aliasing on real camera video while rejecting glare/white-gap pixels per tap.
+  float sigSum = 0.0;
+  float lumSum = 0.0;
+  float validCount = 0.0;
+
+  for (int dr = -1; dr <= 1; dr++) {
+    float r = clamp(rBase + float(dr) * (rStep * 0.26), rMin, rMax);
+    for (int dt = -1; dt <= 1; dt++) {
+      float theta = thetaBase + float(dt) * (BIN_ANG_STEP * 0.30);
+      float u = r * cos(theta);
+      float v = r * sin(theta);
+
+      // Forward projective homography: R(phi) * diag(a, b) * Proj(uProjK) * R(-phi)
+      float uD = c * u + s * v;
+      float vD = -s * u + c * v;
+      float invDen = 1.0 / max(0.2, 1.0 - k * vD);
+      float xe = s1k2 * uD * invDen;
+      float ye = (vD - k) * invDen;
+
+      float lx = uEllipseNorm.z * xe;
+      float ly = uEllipseNorm.w * ye;
+      vec2 roiUv = uEllipseNorm.xy + vec2(c * lx - s * ly, s * lx + c * ly);
+      if (roiUv.x < 0.0 || roiUv.x > 1.0 || roiUv.y < 0.0 || roiUv.y > 1.0) continue;
+
+      vec2 vidUv = uCropUv.xy + roiUv * uCropUv.zw;
+      vec3 rgb = texture(uVideoTex, vidUv).rgb;
+
+      float lum = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+      float maxC = max(rgb.r, max(rgb.g, rgb.b));
+      float minC = min(rgb.r, min(rgb.g, rgb.b));
+      float chroma = maxC - minC;
+
+      bool clippedGlare =
+        (lum > 0.95 && chroma < 0.05) ||
+        (minC > 0.94) ||
+        (uIsDarkBg < 0.5 && lum > softGlareLum && chroma < 0.063);
+      bool crushedDark = (uIsDarkBg > 0.5) && (lum < 0.035);
+      if (clippedGlare || crushedDark) continue;
+
+      float denom = max(0.188, rgb.r + rgb.g + rgb.b);
+      sigSum += clamp((rgb.r - rgb.g) / denom, -1.0, 1.0);
+      lumSum += lum;
+      validCount += 1.0;
+    }
+  }
+
+  if (validCount < 2.5) {
     fragColor = vec4(0.5, 0.0, 0.0, 0.0);
     return;
   }
 
-  vec2 vidUv = uCropUv.xy + roiUv * uCropUv.zw;
-  vec3 rgb = texture(uVideoTex, vidUv).rgb;
-
-  float lum = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
-  float maxC = max(rgb.r, max(rgb.g, rgb.b));
-  float minC = min(rgb.r, min(rgb.g, rgb.b));
-  float chroma = maxC - minC;
-
-  // Validity mask: reject only truly saturated/clipped glare and crushed shadows
-  // (non-clipped additive white glare cancels identically in R - G)
-  bool clippedGlare = (lum > 0.95 && chroma < 0.05) || (minC > 0.94) || (uIsDarkBg < 0.5 && lum > 0.886 && chroma < 0.063);
-  bool crushedDark = (uIsDarkBg > 0.5) && (lum < 0.035);
-  float valid = (clippedGlare || crushedDark) ? 0.0 : 1.0;
-
-  // Bayer R+2G opponent-chroma (invariant to exposure and strong under Night Shift)
-  float denom = max(0.188, rgb.r + rgb.g + rgb.b);
-  float sig = clamp((rgb.r - rgb.g) / denom, -1.0, 1.0);
+  float sig = clamp(sigSum / validCount, -1.0, 1.0);
+  float lum = clamp(lumSum / validCount, 0.0, 1.0);
 
   // Pack sig in [-1, +1] as 16-bit fixed-point across R (high byte) and G (low byte)
   float norm16 = floor(clamp(sig * 0.5 + 0.5, 0.0, 1.0) * 65535.0 + 0.5);
   float hi = floor(norm16 / 256.0) / 255.0;
   float lo = mod(norm16, 256.0) / 255.0;
 
-  fragColor = vec4(hi, lo, clamp(lum, 0.0, 1.0), valid);
+  fragColor = vec4(hi, lo, lum, 1.0);
 }
 `;
 
@@ -170,7 +192,9 @@ export class GpuPolarUnwarper {
     { timeMs: number; ellipse: OrbEllipse } | null,
   ] = [null, null];
   private writeIdx = 0;
-  private usePbo = true;
+  // Direct texture-backed FBO readPixels (5.7 KB, <0.5 ms on iOS Metal) avoids the 1-frame PBO
+  // latency and 6-frame resetPbo() drops that starve 100 ms DBPSK slot windows at 30 fps.
+  private usePbo = false;
   private contextLost = false;
 
   private uniforms!: {
@@ -180,6 +204,7 @@ export class GpuPolarUnwarper {
     uPhi: WebGLUniformLocation | null;
     uProjK: WebGLUniformLocation | null;
     uIsDarkBg: WebGLUniformLocation | null;
+    uBgLum: WebGLUniformLocation | null;
   };
 
   private readonly onContextLostBound: (ev: Event) => void;
@@ -230,6 +255,7 @@ export class GpuPolarUnwarper {
       uPhi: gl.getUniformLocation(this.program, 'uPhi'),
       uProjK: gl.getUniformLocation(this.program, 'uProjK'),
       uIsDarkBg: gl.getUniformLocation(this.program, 'uIsDarkBg'),
+      uBgLum: gl.getUniformLocation(this.program, 'uBgLum'),
     };
 
     const quadVao = gl.createVertexArray();
@@ -276,23 +302,9 @@ export class GpuPolarUnwarper {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.bindTexture(gl.TEXTURE_2D, null);
 
-    // Double-buffered PIXEL_PACK_BUFFER for non-blocking async readback
-    const pbo0 = gl.createBuffer();
-    const pbo1 = gl.createBuffer();
-    if (pbo0 && pbo1 && typeof gl.fenceSync === 'function') {
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo0);
-      gl.bufferData(gl.PIXEL_PACK_BUFFER, POLAR_BYTE_LENGTH, gl.STREAM_READ);
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo1);
-      gl.bufferData(gl.PIXEL_PACK_BUFFER, POLAR_BYTE_LENGTH, gl.STREAM_READ);
-      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-      this.pbos = [pbo0, pbo1];
-      this.usePbo = true;
-    } else {
-      if (pbo0) gl.deleteBuffer(pbo0);
-      if (pbo1) gl.deleteBuffer(pbo1);
-      this.pbos = null;
-      this.usePbo = false;
-    }
+    // Direct texture-backed FBO readPixels (zero-drop, zero-lag for 100 ms DBPSK)
+    this.pbos = null;
+    this.usePbo = false;
     this.fences = [null, null];
     this.pboMeta = [null, null];
     this.writeIdx = 0;
@@ -379,6 +391,7 @@ export class GpuPolarUnwarper {
     gl.uniform1f(this.uniforms.uPhi, ellipse.phi);
     gl.uniform1f(this.uniforms.uProjK, Number.isFinite(ellipse.projK) ? ellipse.projK! : 0);
     gl.uniform1f(this.uniforms.uIsDarkBg, isDarkBg);
+    gl.uniform1f(this.uniforms.uBgLum, bgLum);
 
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 

@@ -184,7 +184,7 @@ describe('Phase 1 Synthetic Optical Channel Loopback', () => {
               out[dst + 3] = 0;
               continue;
             }
-            const sig = Math.max(-1, Math.min(1, (R - G) / (R + G + 24)));
+            const sig = Math.max(-1, Math.min(1, (R - G) / Math.max(48, R + G + B)));
             const u16 = Math.round(Math.max(0, Math.min(65535, (sig * 0.5 + 0.5) * 65535)));
             out[dst] = (u16 >> 8) & 0xff;
             out[dst + 1] = u16 & 0xff;

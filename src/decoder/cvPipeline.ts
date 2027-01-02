@@ -65,6 +65,10 @@ export interface FrameTelemetry {
   pilotSnr: number;
   pilotLocked: boolean;
   slotFired: boolean;
+  /** Smoothed pilot carrier amplitude (for real-device debug diagnostics). */
+  pilotAmp?: number;
+  /** Fraction of valid data zones currently decoded as bit=1 (for real-device debug diagnostics). */
+  onesRatio?: number;
   assembler: AssemblerStatus;
   /** Borrowed zero-GC scratch view valid until the next processFrame/processPolarFrame call. */
   zoneDiffs: Float32Array;
@@ -575,8 +579,12 @@ export class ParticleCloudDecoder {
   private pilotDcEma = 0;
   private pilotDcInitialized = false;
   private pilotAmpEma = 0.05;
+  private lastOnesRatio = 0;
   private readonly zoneMaxEma = new Float32Array(TOTAL_ZONES);
   private readonly zoneExtInit = new Uint8Array(TOTAL_ZONES);
+  private readonly dataDiffMag = new Float32Array(DATA_ZONES);
+  private readonly dataValidRatio = new Float32Array(DATA_ZONES);
+  private readonly dataGlareScale = new Float32Array(DATA_ZONES);
 
 
   private readonly softSlotPool: Float32Array[] = [];
@@ -918,39 +926,27 @@ export class ParticleCloudDecoder {
     //    |currVal - prevVal| cancels local DC identically (zero radial density gradient,
     //    zero Night Shift AWB bias, zero drifting specular glare bias).
     //    bit = 1 (flip) -> |curr - prev| ≈ 2 * A_z; bit = 0 (hold) -> |curr - prev| ≈ 0.
-    //    Track each zone's peak flip step 2*A_z via fast-attack/slow-decay envelope so
-    //    glare-attenuated zones adapt their local threshold A_z without DC drift.
+    //    Pass 1: collect per-zone diffMag, validRatio, glareScale, and build a robust 2-class
+    //    slot midpoint (p20 + p80)/2 so real-camera 4:2:0 / PSF attenuation never collapses
+    //    bit=1 flips into all-0 decisions.
+    const pilotDcAbs = Math.abs(this.pilotDcEma);
+    let validDataCount = 0;
     for (let i = 0; i < DATA_ZONES; i++) {
       const z = DATA_ZONE_LIST[i].id;
       const total = this.zoneTotalBins[z];
       const wSum = this.zoneWeightSums[z];
       const validRatio = total > 0 ? wSum / total : 0;
-      // Emit LLR = 0 (erasure) only when virtually the entire zone is clipped/glared
+      this.dataValidRatio[i] = validRatio;
+
       if (validRatio >= 0.12) {
         const prevVal = this.zonePrev[z] / wSum;
         const currVal = this.zoneCurr[z] / wSum;
         const diffMag = Math.abs(currVal - prevVal);
+        this.dataDiffMag[i] = diffMag;
 
-        // zoneMaxEma[z] tracks the local flip peak 2*A_z (initialized from pilot 2*pilotAmp)
-        if (!this.zoneExtInit[z]) {
-          this.zoneMaxEma[z] = 2 * pilotAmp;
-          this.zoneExtInit[z] = 1;
-        } else if (diffMag > this.zoneMaxEma[z]) {
-          this.zoneMaxEma[z] = 0.65 * this.zoneMaxEma[z] + 0.35 * diffMag;
-        } else {
-          const target = Math.max(diffMag, 1.35 * pilotAmp);
-          this.zoneMaxEma[z] = 0.992 * this.zoneMaxEma[z] + 0.008 * target;
-        }
-
-        // Optimal decision threshold is 0.5 * (2 * A_z) = A_z, bounded by pilot reference
-        const localHalfStep = Math.max(
-          pilotAmp * 0.55,
-          Math.min(pilotAmp * 1.45, 0.5 * this.zoneMaxEma[z])
-        );
         // Glare-washout erasure: when a zone's local chroma depth collapses relative to
         // the outer pilots (even under Night Shift where |pilotDcEma|≈0.015), attenuate or
         // erase its LLR so GMD erasure RS + Chase-6 erase glared zones instead of seeing false 0s.
-        const pilotDcAbs = Math.abs(this.pilotDcEma);
         let glareScale = 1.0;
         if (pilotDcAbs > 0.008) {
           const zoneDcAbs = 0.5 * (Math.abs(prevVal) + Math.abs(currVal));
@@ -959,11 +955,90 @@ export class ParticleCloudDecoder {
             glareScale = ratio < 0.35 ? 0.0 : ratio * ratio;
           }
         }
-        this.zoneDiffs[z] = (diffMag - localHalfStep) * validRatio * glareScale;
+        this.dataGlareScale[i] = glareScale;
+
+        // Bounded, non-ratcheting envelope tracker (tracks true per-zone 2*A_z without 4s spike lock)
+        const clampedObs = Math.max(0.85 * pilotAmp, Math.min(2.30 * pilotAmp, diffMag));
+        if (!this.zoneExtInit[z]) {
+          this.zoneMaxEma[z] = 2 * pilotAmp;
+          this.zoneExtInit[z] = 1;
+        } else if (diffMag > this.zoneMaxEma[z]) {
+          this.zoneMaxEma[z] = 0.82 * this.zoneMaxEma[z] + 0.18 * clampedObs;
+        } else {
+          const target = Math.max(clampedObs, 1.05 * pilotAmp);
+          this.zoneMaxEma[z] = 0.98 * this.zoneMaxEma[z] + 0.02 * target;
+        }
+
+        if (glareScale >= 0.25) {
+          this.sortScratch[validDataCount++] = diffMag;
+        }
+      } else {
+        this.dataDiffMag[i] = 0;
+        this.dataGlareScale[i] = 0;
+      }
+    }
+
+    // Exact 1-D Otsu 2-class threshold across valid data zones (handles unbalanced 0/1 slots cleanly, Zero-GC)
+    let useOtsu = false;
+    let otsuMid = pilotAmp;
+    if (validDataCount >= 14) {
+      insertionSortInPlace(this.sortScratch, validDataCount);
+      let totalSum = 0;
+      for (let k = 0; k < validDataCount; k++) totalSum += this.sortScratch[k];
+
+      let bestVar = -1;
+      let bestK = -1;
+      let bestMeanLo = 0;
+      let bestMeanHi = 0;
+      let sumLo = 0;
+      const minClass = 3;
+      for (let k = 0; k < validDataCount - minClass; k++) {
+        sumLo += this.sortScratch[k];
+        const nLo = k + 1;
+        if (nLo < minClass) continue;
+        const nHi = validDataCount - nLo;
+        const meanLo = sumLo / nLo;
+        const meanHi = (totalSum - sumLo) / nHi;
+        const diff = meanHi - meanLo;
+        const betweenVar = nLo * nHi * diff * diff;
+        if (betweenVar > bestVar) {
+          bestVar = betweenVar;
+          bestK = k;
+          bestMeanLo = meanLo;
+          bestMeanHi = meanHi;
+        }
+      }
+      if (bestK >= 0 && bestMeanHi > pilotAmp * 0.45 && bestMeanHi > bestMeanLo * 1.8) {
+        otsuMid = 0.5 * (bestMeanLo + bestMeanHi);
+        useOtsu = true;
+      }
+    }
+
+    let onesCount = 0;
+    let activeCount = 0;
+    for (let i = 0; i < DATA_ZONES; i++) {
+      const z = DATA_ZONE_LIST[i].id;
+      const validRatio = this.dataValidRatio[i];
+      if (validRatio >= 0.12) {
+        const diffMag = this.dataDiffMag[i];
+        const glareScale = this.dataGlareScale[i];
+        const emaHalf = 0.5 * this.zoneMaxEma[z];
+        const rawHalf = useOtsu ? 0.30 * otsuMid + 0.70 * emaHalf : emaHalf;
+        const localHalfStep = Math.max(
+          pilotAmp * 0.38,
+          Math.min(pilotAmp * 1.20, rawHalf)
+        );
+        const llr = (diffMag - localHalfStep) * validRatio * glareScale;
+        this.zoneDiffs[z] = llr;
+        if (glareScale > 0) {
+          activeCount++;
+          if (llr >= 0) onesCount++;
+        }
       } else {
         this.zoneDiffs[z] = 0;
       }
     }
+    this.lastOnesRatio = activeCount > 0 ? onesCount / activeCount : 0;
   }
 
   async processFrame(
@@ -1591,6 +1666,8 @@ export class ParticleCloudDecoder {
       pilotSnr: Math.max(0, snr),
       pilotLocked: this.pilotLocked,
       slotFired,
+      pilotAmp: this.pilotAmpEma,
+      onesRatio: this.lastOnesRatio,
       assembler: this.assembler.getStatus(),
       zoneDiffs: this.zoneDiffs,
       pilotRingDiff: this.pilotDiff,

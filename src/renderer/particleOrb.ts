@@ -104,14 +104,14 @@ vec3 fluidVelocity(vec3 p, float t) {
 }
 
 // Smooth bilinearly blended lookup on a single ring (zero sharp sector edges)
-float sampleRingSmooth(int ringOffset, int sectorCount, float theta) {
+float sampleRingSmooth(int ringOffset, int sectorCount, float theta, float edgeLo, float edgeHi) {
   float fCount = float(sectorCount);
   float stepAng = TWO_PI / fCount;
   float sCont = mod(theta, TWO_PI) / stepAng;
   int s0 = int(floor(sCont)) % sectorCount;
   int s1 = (s0 + 1) % sectorCount;
   float frac = fract(sCont);
-  float w = smoothstep(0.24, 0.76, frac);
+  float w = smoothstep(edgeLo, edgeHi, frac);
   float m0 = uZoneMod[ringOffset + s0];
   float m1 = uZoneMod[ringOffset + s1];
   return mix(m0, m1, w);
@@ -124,12 +124,13 @@ float sampleModField(vec2 uv) {
   float theta = atan(uv.y, uv.x);
   if (theta < 0.0) theta += TWO_PI;
 
-  float m0 = sampleRingSmooth(0, 4, theta);
-  float m1 = sampleRingSmooth(4, 12, theta);
-  float m2 = sampleRingSmooth(16, 20, theta);
+  float m0 = sampleRingSmooth(0, 4, theta, 0.24, 0.76);
+  float m1 = sampleRingSmooth(4, 12, theta, 0.28, 0.72);
+  // Tighter transition on 18° outer sectors preserves flat-top chroma under camera 4:2:0 blur
+  float m2 = sampleRingSmooth(16, 20, theta, 0.36, 0.64);
 
-  float b01 = smoothstep(0.32, 0.40, r);
-  float b12 = smoothstep(0.62, 0.70, r);
+  float b01 = smoothstep(0.33, 0.39, r);
+  float b12 = smoothstep(0.63, 0.69, r);
   float m = mix(mix(m0, m1, b01), m2, b12);
 
   float coreFade = smoothstep(0.02, 0.08, r);

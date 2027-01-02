@@ -133,7 +133,8 @@ function drawDebugHud(
   w: number,
   h: number,
   tel: FrameTelemetry,
-  clearFirst = true
+  clearFirst = true,
+  diagText?: string
 ) {
   if (clearFirst) ctx.clearRect(0, 0, w, h);
   if (!tel.ellipse.valid) return;
@@ -196,6 +197,18 @@ function drawDebugHud(
     ctx.lineTo((e.cx + m00 * u0 + m01 * v0) * sx, (e.cy + m10 * u0 + m11 * v0) * sy);
     ctx.stroke();
   }
+
+  if (diagText) {
+    ctx.font = '600 10px -apple-system, BlinkMacSystemFont, monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    const padX = 6;
+    const textW = ctx.measureText(diagText).width;
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.58)';
+    ctx.fillRect(w * 0.5 - textW * 0.5 - padX, h - 18, textW + padX * 2, 15);
+    ctx.fillStyle = '#f5f7ff';
+    ctx.fillText(diagText, w * 0.5, h - 5);
+  }
   ctx.restore();
 }
 
@@ -240,10 +253,31 @@ let scanBusy = false;
 let scanActive = false;
 let scanCompleted = false;
 let lastDecodedText = '';
+let hudDiagWindowStart = 0;
+let hudFrameCount = 0;
+let hudSlotCount = 0;
+let hudMeasuredFps = 0;
+let hudMeasuredSlotsPerSec = 0;
 
 function updateScanUi(tel: FrameTelemetry) {
+  const now = performance.now();
+  if (hudDiagWindowStart === 0) hudDiagWindowStart = now;
+  hudFrameCount++;
+  if (tel.slotFired) hudSlotCount++;
+  const elapsed = now - hudDiagWindowStart;
+  if (elapsed >= 1000) {
+    hudMeasuredFps = (hudFrameCount * 1000) / elapsed;
+    hudMeasuredSlotsPerSec = (hudSlotCount * 1000) / elapsed;
+    hudDiagWindowStart = now;
+    hudFrameCount = 0;
+    hudSlotCount = 0;
+  }
+
   if (optHud.checked) {
-    drawDebugHud(scanOverlayCtx, scanOverlay.width, scanOverlay.height, tel, true);
+    const ampStr = (tel.pilotAmp ?? 0).toFixed(3);
+    const onesPct = Math.round((tel.onesRatio ?? 0) * 100);
+    const diag = `${hudMeasuredFps.toFixed(0)}fps ${hudMeasuredSlotsPerSec.toFixed(1)}sl/s A=${ampStr} 1s=${onesPct}%`;
+    drawDebugHud(scanOverlayCtx, scanOverlay.width, scanOverlay.height, tel, true, diag);
   } else {
     scanOverlayCtx.clearRect(0, 0, scanOverlay.width, scanOverlay.height);
   }
@@ -511,6 +545,11 @@ btnResetScan.addEventListener('click', () => {
   lastValidEllipse = null;
   polarFrameCounter = 0;
   lastPresentedFrames = -1;
+  hudDiagWindowStart = 0;
+  hudFrameCount = 0;
+  hudSlotCount = 0;
+  hudMeasuredFps = 0;
+  hudMeasuredSlotsPerSec = 0;
   gpuUnwarper?.resetPbo();
   scanWorker?.postMessage({ type: 'reset' });
   viewfinderWrap.classList.remove('locking', 'done');
