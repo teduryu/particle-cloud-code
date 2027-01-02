@@ -1,22 +1,23 @@
-import { DEFAULT_SLOT_DURATION_MS } from './core/modem.ts';
-import { EncodedMessage, encodeMessage } from './core/protocol.ts';
-import { FrameTelemetry, ParticleCloudDecoder, RingDiagStats, ROI_SIZE } from './decoder/cvPipeline.ts';
+import { DEFAULT_CHROMA_DEPTH, DEFAULT_SLOT_DURATION_MS, SLOT_DURATIONS_MS } from './core/modem.ts';
+import { EncodedMessage, encodeMessage, SYNC_PER_SLOT, WIRE_VERSION } from './core/protocol.ts';
+import { DATA_ZONES, DATA_ZONE_LIST, RING_SPECS } from './core/zones.ts';
+import { FrameTelemetry, ParticleCloudDecoder, ROI_SIZE } from './decoder/cvPipeline.ts';
 import { ParticleOrbRenderer } from './renderer/particleOrb.ts';
 import { synthesizeCameraFrame } from './simulator/opticalChannel.ts';
 import { CameraScannerController, CameraStreamInfo, ScannerFrameMeta } from './ui/cameraScanner.ts';
 import {
+  drawCellBars,
+  drawCellMap,
   drawDebugHud,
-  drawPilotRingProfile,
   drawTelemetrySparkline,
-  drawZoneDiffBars,
   TelemetrySample,
 } from './ui/debugHud.ts';
 
 const MAX_HISTORY = 120;
 const MAX_LOGS = 160;
+const NO_SLOT = new Float32Array(DATA_ZONES);
 
 // --- Shared State ---
-let currentMsgId = 0;
 let activeEncoded: EncodedMessage | null = null;
 let orbRenderer: ParticleOrbRenderer | null = null;
 
@@ -114,6 +115,7 @@ const btnCopyEmitJson = document.getElementById('btn-copy-emit-json') as HTMLBut
 const optTheme = document.getElementById('opt-theme') as HTMLSelectElement;
 const optChroma = document.getElementById('opt-chroma') as HTMLInputElement;
 const valChroma = document.getElementById('val-chroma') as HTMLElement;
+const optSlot = document.getElementById('opt-slot') as HTMLSelectElement;
 const optLum = document.getElementById('opt-lum') as HTMLInputElement;
 const valLum = document.getElementById('val-lum') as HTMLElement;
 const optReduced = document.getElementById('opt-reduced') as HTMLInputElement;
@@ -123,22 +125,36 @@ if (urlParams.has('text')) {
 }
 const osReduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 optReduced.checked = osReduced;
+optSlot.append(
+  ...SLOT_DURATIONS_MS.map((ms) => {
+    const hz = Math.round(1000 / ms);
+    const label = ms === DEFAULT_SLOT_DURATION_MS ? `毎秒${hz}回（標準）` : `毎秒${hz}回`;
+    return new Option(label, String(ms), false, ms === DEFAULT_SLOT_DURATION_MS);
+  })
+);
+optChroma.value = String(Math.round(DEFAULT_CHROMA_DEPTH * 100));
+valChroma.textContent = `${optChroma.value}%`;
 
-async function updateEncodedMessage(): Promise<void> {
-  const text = emitTextarea.value;
-  currentMsgId = (currentMsgId + 1) & 0x03;
+const slotDurationMs = (): number => Number(optSlot.value);
+
+/** Shortest listening time: the stream is decodable once about 1.1 symbols per bit have arrived. */
+function minimumSeconds(encoded: EncodedMessage): number {
+  const { frameBytes, blocks } = encoded.format;
+  const slots = Math.ceil((frameBytes * 8 * 1.1) / (DATA_ZONES - SYNC_PER_SLOT)) * blocks;
+  return (slots * slotDurationMs()) / 1000;
+}
+
+function updateEncodedMessage(): void {
   try {
-    activeEncoded = await encodeMessage(text, currentMsgId, true);
+    activeEncoded = encodeMessage(emitTextarea.value);
     orbRenderer?.setMessage(activeEncoded);
 
-    const compTag = activeEncoded.compressed ? ' (deflate)' : ' (raw)';
-    statBytes.textContent = `${activeEncoded.rawByteLength} B → ${activeEncoded.encodedByteLength} B${compTag}`;
-    statProfile.textContent = `profile: ${activeEncoded.profile.name} (RS ${activeEncoded.profile.n},${activeEncoded.profile.k})`;
-    const parityNote = activeEncoded.parityBlockCount > 0 ? ` + ${activeEncoded.parityBlockCount} parity` : '';
-    statBlocks.textContent = `${activeEncoded.totalBlocks} blocks${parityNote}`;
-    statSlots.textContent = `${activeEncoded.slots.length} slots (msgId=${activeEncoded.msgId})`;
-    const etaSec = (activeEncoded.slots.length * DEFAULT_SLOT_DURATION_MS) / 1000;
-    statEta.textContent = `1周 ${etaSec.toFixed(2)}s`;
+    const { rawByteLength, encodedByteLength, compressed, format, slotStates } = activeEncoded;
+    statBytes.textContent = `${rawByteLength} B → ${encodedByteLength} B${compressed ? '（圧縮）' : ''}`;
+    statProfile.textContent = `フレーム ${format.frameBytes} B`;
+    statBlocks.textContent = `${format.blocks} ブロック`;
+    statSlots.textContent = `1周 ${slotStates.length} スロット`;
+    statEta.textContent = `最短 ${minimumSeconds(activeEncoded).toFixed(2)} 秒`;
   } catch (err) {
     statBytes.textContent = err instanceof Error ? err.message : 'エンコードエラー';
   }
@@ -146,17 +162,15 @@ async function updateEncodedMessage(): Promise<void> {
 
 function startOrbRenderer(): void {
   orbRenderer?.start((nowMs) => {
-    const info = orbRenderer!.getCurrentSlotInfo(nowMs);
-    if (info.totalBlocks > 0) {
-      statCarousel.textContent = `Block ${info.blockIndex + 1}/${info.totalBlocks} · Slot ${info.slotIndex + 1}`;
-    }
+    const slot = orbRenderer!.getCurrentSlot(nowMs) + 1;
+    statCarousel.textContent = `スロット ${slot} / ${activeEncoded?.slotStates.length ?? 0}`;
   });
 }
 
 try {
   orbRenderer = new ParticleOrbRenderer(orbCanvas, {
     theme: 'light',
-    chromaDepth: 1.0,
+    chromaDepth: DEFAULT_CHROMA_DEPTH,
     lumAssist: 0.0,
     slotDurationMs: DEFAULT_SLOT_DURATION_MS,
     reducedMotion: osReduced,
@@ -167,13 +181,13 @@ try {
 }
 
 emitTextarea.addEventListener('input', () => {
-  void updateEncodedMessage();
+  updateEncodedMessage();
 });
 
 document.querySelectorAll<HTMLButtonElement>('[data-payload]').forEach((btn) => {
   btn.addEventListener('click', () => {
     emitTextarea.value = btn.dataset.payload || '';
-    void updateEncodedMessage();
+    updateEncodedMessage();
   });
 });
 
@@ -186,6 +200,11 @@ optTheme.addEventListener('change', () => {
 optChroma.addEventListener('input', () => {
   valChroma.textContent = `${optChroma.value}%`;
   orbRenderer?.setOptions({ chromaDepth: Number(optChroma.value) / 100 });
+});
+
+optSlot.addEventListener('change', () => {
+  orbRenderer?.setOptions({ slotDurationMs: slotDurationMs() });
+  updateEncodedMessage();
 });
 
 optLum.addEventListener('input', () => {
@@ -208,27 +227,24 @@ btnCopyEmitJson.addEventListener('click', () => {
       chromaDepth: Number(optChroma.value) / 100,
       lumAssist: Number(optLum.value) / 1000,
       reducedMotion: optReduced.checked,
-      slotDurationMs: DEFAULT_SLOT_DURATION_MS,
+      slotDurationMs: slotDurationMs(),
     },
     encoded: {
       text: activeEncoded.text,
-      wireVersion: activeEncoded.wireVersion,
-      profile: activeEncoded.profile,
+      wireVersion: WIRE_VERSION,
       compressed: activeEncoded.compressed,
-      msgId: activeEncoded.msgId,
       rawByteLength: activeEncoded.rawByteLength,
       encodedByteLength: activeEncoded.encodedByteLength,
-      totalBlocks: activeEncoded.totalBlocks,
-      parityBlockCount: activeEncoded.parityBlockCount,
-      superframeCount: activeEncoded.superframes.length,
-      slotCount: activeEncoded.slots.length,
-      carouselDurationSec: Number(((activeEncoded.slots.length * DEFAULT_SLOT_DURATION_MS) / 1000).toFixed(3)),
+      frameBytes: activeEncoded.format.frameBytes,
+      blocks: activeEncoded.format.blocks,
+      slotCount: activeEncoded.slotStates.length,
+      minimumSec: Number(minimumSeconds(activeEncoded).toFixed(3)),
     },
   };
   void copyTextWithFeedback(btnCopyEmitJson, JSON.stringify(payload, null, 2));
 });
 
-void updateEncodedMessage();
+updateEncodedMessage();
 
 // ============================================================
 // TAB 2: CAMERA DIAGNOSTICS LAB
@@ -252,10 +268,10 @@ const btnClearLog = document.getElementById('btn-clear-log') as HTMLButtonElemen
 
 const chartSparkline = document.getElementById('chart-sparkline') as HTMLCanvasElement;
 const chartSparklineCtx = chartSparkline.getContext('2d')!;
-const chartPilotRing = document.getElementById('chart-pilot-ring') as HTMLCanvasElement;
-const chartPilotRingCtx = chartPilotRing.getContext('2d')!;
-const chartZoneBars = document.getElementById('chart-zone-bars') as HTMLCanvasElement;
-const chartZoneBarsCtx = chartZoneBars.getContext('2d')!;
+const chartCellMap = document.getElementById('chart-cell-map') as HTMLCanvasElement;
+const chartCellMapCtx = chartCellMap.getContext('2d')!;
+const chartCellBars = document.getElementById('chart-cell-bars') as HTMLCanvasElement;
+const chartCellBarsCtx = chartCellBars.getContext('2d')!;
 
 const kvRes = document.getElementById('kv-res') as HTMLElement;
 const kvFps = document.getElementById('kv-fps') as HTMLElement;
@@ -275,7 +291,7 @@ const kvTiming = document.getElementById('kv-timing') as HTMLElement;
 const scanStatusBadge = document.getElementById('scan-status-badge') as HTMLSpanElement;
 const kvProto = document.getElementById('kv-proto') as HTMLElement;
 const telBlocks = document.getElementById('tel-blocks') as HTMLElement;
-const telRs = document.getElementById('tel-rs') as HTMLElement;
+const telProgress = document.getElementById('tel-progress') as HTMLElement;
 const kvTotals = document.getElementById('kv-totals') as HTMLElement;
 
 const scanBlockPills = document.getElementById('scan-block-pills') as HTMLDivElement;
@@ -290,15 +306,12 @@ let firstLockMs: number | null = null;
 let decodeCompleteMs: number | null = null;
 let prevEllipseValid = false;
 let prevPilotLocked = false;
-let prevReceivedCount = 0;
+let prevReceivedBlocks = 0;
 let lastTelemetry: FrameTelemetry | null = null;
 let lastMeta: ScannerFrameMeta | null = null;
 let lastStreamInfo: CameraStreamInfo | null = null;
 
 const telemetryHistory: TelemetrySample[] = [];
-const slotRingHistory: RingDiagStats[][] = [];
-const MAX_SLOT_RING_HISTORY = 30;
-let lastSlotRingStats: RingDiagStats[] | null = null;
 const eventLogs: string[] = [];
 
 function appendLog(msg: string): void {
@@ -316,15 +329,39 @@ function resetScanDiagnostics(): void {
   decodeCompleteMs = null;
   prevEllipseValid = false;
   prevPilotLocked = false;
-  prevReceivedCount = 0;
+  prevReceivedBlocks = 0;
   lastTelemetry = null;
   lastMeta = null;
   telemetryHistory.length = 0;
-  slotRingHistory.length = 0;
-  lastSlotRingStats = null;
   drawTelemetrySparkline(chartSparklineCtx, chartSparkline.width, chartSparkline.height, telemetryHistory);
-  drawPilotRingProfile(chartPilotRingCtx, chartPilotRing.width, chartPilotRing.height, new Float32Array(0), 0, false);
-  drawZoneDiffBars(chartZoneBarsCtx, chartZoneBars.width, chartZoneBars.height, new Float32Array(0));
+  drawCellMap(chartCellMapCtx, chartCellMap.width, chartCellMap.height, NO_SLOT);
+  drawCellBars(chartCellBarsCtx, chartCellBars.width, chartCellBars.height, NO_SLOT);
+}
+
+/** Mean |LLR| of the newest slot per ring, centre first. */
+function ringStrength(slotLlr: Float32Array): number[] {
+  return RING_SPECS.map((_, ring) => {
+    const cells = DATA_ZONE_LIST.filter((z) => z.ring === ring);
+    const sum = cells.reduce((acc, z) => acc + Math.abs(slotLlr[z.dataIndex]), 0);
+    return Number((sum / cells.length).toFixed(2));
+  });
+}
+
+function telemetryJson(tel: FrameTelemetry) {
+  return {
+    ellipse: tel.ellipse,
+    rotationDeg: Number(tel.rotationDeg.toFixed(2)),
+    projK: tel.projK,
+    pilotSnr: Number(tel.pilotSnr.toFixed(3)),
+    pilotLocked: tel.pilotLocked,
+    pilotAmp: Number(tel.pilotAmp.toFixed(4)),
+    slotMs: Number(tel.slotMs.toFixed(2)),
+    rsSkewMs: Number(tel.rsSkewMs.toFixed(2)),
+    invalidEllipseCount: tel.invalidEllipseCount,
+    ringMeanAbsLlr: ringStrength(tel.slotLlr),
+    slotLlr: Array.from(tel.slotLlr, (v) => Number(v.toFixed(2))),
+    receiver: tel.receiver,
+  };
 }
 
 function buildDiagnosticSnapshot() {
@@ -336,17 +373,16 @@ function buildDiagnosticSnapshot() {
   const isFiniteNum = (v: number | undefined): v is number => typeof v === 'number' && Number.isFinite(v);
   const capTimes = telemetryHistory.map((s) => s.captureMs).filter(isFiniteNum);
   const wrkTimes = telemetryHistory.map((s) => s.workerMs).filter(isFiniteNum);
-  const slTimes = telemetryHistory.map((s) => s.slotDecodeMs).filter(isFiniteNum);
-  const gsTimes = telemetryHistory.map((s) => s.geomSyncMs).filter(isFiniteNum);
+  const decTimes = telemetryHistory.map((s) => s.decodeMs).filter(isFiniteNum);
 
   return {
-    schemaVersion: 'pcc-dev-diag-v1',
+    schemaVersion: 'pcc-dev-diag-v2',
     capturedAt: new Date().toISOString(),
     environment: {
       userAgent: navigator.userAgent,
       platform: navigator.platform,
       devicePixelRatio: window.devicePixelRatio,
-      slotDurationMs: DEFAULT_SLOT_DURATION_MS,
+      wireVersion: WIRE_VERSION,
       url: window.location.href,
     },
     camera: lastStreamInfo,
@@ -374,56 +410,11 @@ function buildDiagnosticSnapshot() {
         captureMax: capTimes.length ? Number(Math.max(...capTimes).toFixed(2)) : null,
         workerAvg: wrkTimes.length ? Number(avg(wrkTimes).toFixed(2)) : null,
         workerMax: wrkTimes.length ? Number(Math.max(...wrkTimes).toFixed(2)) : null,
-        slotDecodeAvg: slTimes.length ? Number(avg(slTimes).toFixed(2)) : null,
-        slotDecodeMax: slTimes.length ? Number(Math.max(...slTimes).toFixed(2)) : null,
-        geomSyncAvg: gsTimes.length ? Number(avg(gsTimes).toFixed(2)) : null,
-        geomSyncMax: gsTimes.length ? Number(Math.max(...gsTimes).toFixed(2)) : null,
+        decodeAvg: decTimes.length ? Number(avg(decTimes).toFixed(2)) : null,
+        decodeMax: decTimes.length ? Number(Math.max(...decTimes).toFixed(2)) : null,
       },
-      ringSummary:
-        slotRingHistory.length > 0
-          ? [0, 1, 2].map((rIdx) => {
-              const latestBias = slotRingHistory[slotRingHistory.length - 1][rIdx].biasScale;
-              return {
-                ring: rIdx,
-                zones: slotRingHistory[slotRingHistory.length - 1][rIdx].zones,
-                slotsSampled: slotRingHistory.length,
-                meanAbsLlr: Number(avg(slotRingHistory.map((s) => s[rIdx].meanAbsLlr)).toFixed(4)),
-                meanDiffMag: Number(avg(slotRingHistory.map((s) => s[rIdx].meanDiffMag)).toFixed(4)),
-                meanValidRatio: Number(avg(slotRingHistory.map((s) => s[rIdx].meanValidRatio)).toFixed(3)),
-                onesRatio: Number(avg(slotRingHistory.map((s) => s[rIdx].onesRatio)).toFixed(3)),
-                biasScale: latestBias !== undefined ? Number(latestBias.toFixed(3)) : null,
-              };
-            })
-          : null,
     },
-    latestTelemetry: lastTelemetry
-      ? {
-          ellipse: lastTelemetry.ellipse,
-          rotationDeg: Number(lastTelemetry.rotationDeg.toFixed(2)),
-          pilotSnr: Number(lastTelemetry.pilotSnr.toFixed(3)),
-          pilotLocked: lastTelemetry.pilotLocked,
-          slotFired: lastTelemetry.slotFired,
-          pilotAmp: lastTelemetry.pilotAmp !== undefined ? Number(lastTelemetry.pilotAmp.toFixed(4)) : null,
-          onesRatio: lastTelemetry.onesRatio !== undefined ? Number(lastTelemetry.onesRatio.toFixed(3)) : null,
-          slotDecodeMs: lastTelemetry.slotDecodeMs !== undefined ? Number(lastTelemetry.slotDecodeMs.toFixed(2)) : null,
-          softSlotCount: lastTelemetry.softSlotCount ?? null,
-          tiltWarnStreak: lastTelemetry.tiltWarnStreak ?? null,
-          invalidEllipseCount: lastTelemetry.invalidEllipseCount ?? null,
-          projKConfidence:
-            lastTelemetry.projKConfidence !== undefined ? Number(lastTelemetry.projKConfidence.toFixed(3)) : null,
-          rsSkewMs: lastTelemetry.rsSkewMs !== undefined ? Number(lastTelemetry.rsSkewMs.toFixed(2)) : null,
-          ringStats: (lastSlotRingStats ?? lastTelemetry.ringStats)?.map((r) => ({
-            ring: r.ring,
-            zones: r.zones,
-            meanAbsLlr: Number(r.meanAbsLlr.toFixed(4)),
-            meanDiffMag: Number(r.meanDiffMag.toFixed(4)),
-            meanValidRatio: Number(r.meanValidRatio.toFixed(3)),
-            onesRatio: Number(r.onesRatio.toFixed(3)),
-            biasScale: r.biasScale !== undefined ? Number(r.biasScale.toFixed(3)) : null,
-          })) ?? null,
-          assembler: lastTelemetry.assembler,
-        }
-      : null,
+    latestTelemetry: lastTelemetry ? telemetryJson(lastTelemetry) : null,
     recentFrames: telemetryHistory.slice(-60).map((s) => ({
       tMs: Math.round(s.tMs),
       snr: Number(s.snr.toFixed(2)),
@@ -431,15 +422,11 @@ function buildDiagnosticSnapshot() {
       rotDeg: Number(s.rotDeg.toFixed(1)),
       locked: s.locked,
       slot: s.slotFired,
-      ones: Number(s.onesRatio.toFixed(2)),
-      gpu: s.usedGpuPolar,
-      rx: s.receivedCount,
+      gpu: s.usedGpuCrop,
+      progress: Number(s.progress.toFixed(3)),
       capMs: s.captureMs !== undefined ? Number(s.captureMs.toFixed(2)) : null,
       wrkMs: s.workerMs !== undefined ? Number(s.workerMs.toFixed(2)) : null,
-      slMs: s.slotDecodeMs !== undefined ? Number(s.slotDecodeMs.toFixed(2)) : null,
-      gpuRoi: s.gpuRoiUsed ?? false,
-      softN: s.softSlotCount ?? null,
-      tiltS: s.tiltWarnStreak ?? null,
+      decMs: s.decodeMs !== undefined ? Number(s.decodeMs.toFixed(2)) : null,
     })),
     eventLog: eventLogs,
   };
@@ -447,15 +434,8 @@ function buildDiagnosticSnapshot() {
 
 function updateScanDiagnosticsUi(tel: FrameTelemetry, meta: ScannerFrameMeta): void {
   lastTelemetry = tel;
-  if (tel.slotFired && tel.ringStats && tel.ringStats.length === 3) {
-    const snap = tel.ringStats.map((r) => ({ ...r }));
-    lastSlotRingStats = snap;
-    if (tel.pilotLocked) {
-      slotRingHistory.push(snap);
-      if (slotRingHistory.length > MAX_SLOT_RING_HISTORY) slotRingHistory.shift();
-    }
-  }
   lastMeta = meta;
+  const { receiver } = tel;
 
   const now = performance.now();
   const relMs = scanSessionStartMs > 0 ? now - scanSessionStartMs : 0;
@@ -473,57 +453,43 @@ function updateScanDiagnosticsUi(tel: FrameTelemetry, meta: ScannerFrameMeta): v
     if (tel.pilotLocked && firstLockMs === null) firstLockMs = relMs;
     appendLog(
       tel.pilotLocked
-        ? `Pilot LOCKED (rot=${tel.rotationDeg.toFixed(1)}°, SNR=${tel.pilotSnr.toFixed(2)}, amp=${(tel.pilotAmp ?? 0).toFixed(3)})`
+        ? `Pilot LOCKED (rot=${tel.rotationDeg.toFixed(1)}°, SNR=${tel.pilotSnr.toFixed(2)}, slot=${tel.slotMs.toFixed(0)}ms, amp=${tel.pilotAmp.toFixed(3)})`
         : `Pilot unlocked (SNR=${tel.pilotSnr.toFixed(2)})`
     );
     prevPilotLocked = tel.pilotLocked;
   }
-  if (tel.assembler.receivedCount > prevReceivedCount) {
+  if (receiver.receivedBlocks > prevReceivedBlocks) {
     appendLog(
-      `Block received: ${tel.assembler.receivedCount}/${tel.assembler.totalBlocks} (profile=${tel.assembler.activeProfile ?? '?'}, RS=${tel.assembler.lastErrorsCorrected}B)`
+      `Block received: ${receiver.receivedBlocks}/${receiver.totalBlocks} (${receiver.frameBytes} B frames, ${receiver.collectedSlots} slots collected)`
     );
-    prevReceivedCount = tel.assembler.receivedCount;
+    prevReceivedBlocks = receiver.receivedBlocks;
   }
-  if (tel.assembler.complete && tel.assembler.text !== null && decodeCompleteMs === null) {
+  if (receiver.complete && receiver.text !== null && decodeCompleteMs === null) {
     decodeCompleteMs = relMs;
-    appendLog(`DECODE COMPLETE in ${(relMs / 1000).toFixed(2)}s (${tel.assembler.text.length} chars)`);
+    appendLog(`DECODE COMPLETE in ${(relMs / 1000).toFixed(2)}s (${receiver.text.length} chars)`);
   }
 
   // Push rolling history sample
   telemetryHistory.push({
     tMs: relMs,
     snr: tel.pilotSnr,
-    amp: tel.pilotAmp ?? 0,
+    amp: tel.pilotAmp,
     rotDeg: tel.rotationDeg,
     locked: tel.pilotLocked,
     slotFired: tel.slotFired,
-    onesRatio: tel.onesRatio ?? 0,
-    fps: meta.measuredFps,
-    valid: tel.ellipse.valid,
-    aspectRatio: tel.ellipse.aspectRatio,
-    projK: tel.ellipse.projK ?? 0,
-    inkStrength: tel.ellipse.inkStrength,
-    bgLum: tel.ellipse.bgLum ?? 0,
-    receivedCount: tel.assembler.receivedCount,
-    totalBlocks: tel.assembler.totalBlocks,
-    rsErrors: tel.assembler.lastErrorsCorrected,
-    usedGpuPolar: meta.usedGpuPolar,
+    usedGpuCrop: meta.usedGpuCrop,
+    progress: receiver.progress,
     captureMs: meta.captureMs,
     workerMs: meta.workerMs,
-    slotDecodeMs: tel.slotDecodeMs,
-    geomSyncMs: meta.geomSyncMs,
-    gpuRoiUsed: meta.gpuRoiUsed,
-    softSlotCount: tel.softSlotCount,
-    tiltWarnStreak: tel.tiltWarnStreak,
+    decodeMs: tel.decodeMs,
   });
   if (telemetryHistory.length > MAX_HISTORY) telemetryHistory.shift();
 
   // HUD Overlay
   if (optHud.checked) {
-    const ampStr = (tel.pilotAmp ?? 0).toFixed(3);
-    const onesPct = Math.round((tel.onesRatio ?? 0) * 100);
-    const modeTag = meta.usedGpuPolar ? 'GPU' : 'CPU';
-    const diag = `${meta.measuredFps.toFixed(0)}fps ${meta.measuredSlotsPerSec.toFixed(1)}sl/s ${modeTag} A=${ampStr} 1s=${onesPct}%`;
+    const ampStr = tel.pilotAmp.toFixed(3);
+    const modeTag = meta.usedGpuCrop ? 'GPU' : 'CPU';
+    const diag = `${meta.measuredFps.toFixed(0)}fps ${meta.measuredSlotsPerSec.toFixed(1)}sl/s ${modeTag} A=${ampStr} ${Math.round(receiver.progress * 100)}%`;
     drawDebugHud(scanOverlayCtx, scanOverlay.width, scanOverlay.height, tel, true, diag);
   } else {
     scanOverlayCtx.clearRect(0, 0, scanOverlay.width, scanOverlay.height);
@@ -531,15 +497,8 @@ function updateScanDiagnosticsUi(tel: FrameTelemetry, meta: ScannerFrameMeta): v
 
   // Live Charts
   drawTelemetrySparkline(chartSparklineCtx, chartSparkline.width, chartSparkline.height, telemetryHistory);
-  drawPilotRingProfile(
-    chartPilotRingCtx,
-    chartPilotRing.width,
-    chartPilotRing.height,
-    tel.pilotRingDiff,
-    tel.rotationDeg,
-    tel.pilotLocked
-  );
-  drawZoneDiffBars(chartZoneBarsCtx, chartZoneBars.width, chartZoneBars.height, tel.zoneDiffs);
+  drawCellMap(chartCellMapCtx, chartCellMap.width, chartCellMap.height, tel.slotLlr);
+  drawCellBars(chartCellBarsCtx, chartCellBars.width, chartCellBars.height, tel.slotLlr);
 
   // Rolling summary stats
   let snrSum = 0;
@@ -556,14 +515,14 @@ function updateScanDiagnosticsUi(tel: FrameTelemetry, meta: ScannerFrameMeta): v
 
   // Key-Value Diagnostics
   kvFps.textContent = `${meta.measuredFps.toFixed(1)} fps / ${meta.measuredSlotsPerSec.toFixed(1)} sl/s`;
-  kvUnwarp.textContent = meta.usedGpuPolar ? 'GPU Polar FBO (120×12)' : 'CPU ROI Sync (128×128)';
+  kvUnwarp.textContent = `${meta.usedGpuCrop ? 'GPU' : 'Canvas2D'} (${ROI_SIZE}×${ROI_SIZE})`;
   kvCapture.textContent = `${meta.captureSource} (${meta.frameIntervalMs.toFixed(1)}ms) / drop=${meta.droppedFrameBursts}`;
 
   const e = tel.ellipse;
   kvEllipse.textContent = e.valid ? `OK (${e.cx.toFixed(1)}, ${e.cy.toFixed(1)})` : '未検出';
   kvAxes.textContent = e.valid ? `(${e.a.toFixed(1)}, ${e.b.toFixed(1)}) AR=${e.aspectRatio.toFixed(2)}` : '--';
   kvProj.textContent = e.valid
-    ? `φ=${((e.phi * 180) / Math.PI).toFixed(1)}° k=${(e.projK ?? 0).toFixed(3)}`
+    ? `φ=${((e.phi * 180) / Math.PI).toFixed(1)}° k=${tel.projK.toFixed(2)}`
     : '--';
   kvInk.textContent = e.valid ? `${e.inkStrength.toFixed(3)}${e.tiltWarning ? ' [TILT!]' : ''}` : '--';
   kvBg.textContent =
@@ -573,41 +532,36 @@ function updateScanDiagnosticsUi(tel: FrameTelemetry, meta: ScannerFrameMeta): v
 
   telRot.textContent = tel.pilotLocked ? `${tel.rotationDeg.toFixed(1)}°` : '--°';
   telSnr.textContent = `${tel.pilotSnr.toFixed(2)} / ${snrAvg.toFixed(2)} / ${snrMax.toFixed(2)}`;
-  kvAmp.textContent = `${(tel.pilotAmp ?? 0).toFixed(4)} / ${Math.round((tel.onesRatio ?? 0) * 100)}%`;
+  kvAmp.textContent = `${tel.pilotAmp.toFixed(4)} / ${tel.slotMs.toFixed(0)}ms`;
   kvLockStats.textContent = `${lockRate.toFixed(0)}% / σ=${rotStd !== null ? `${rotStd.toFixed(1)}°` : '--'}`;
   kvTiming.textContent = `${firstLockMs !== null ? `${(firstLockMs / 1000).toFixed(2)}s` : '--'} / ${
     decodeCompleteMs !== null ? `${(decodeCompleteMs / 1000).toFixed(2)}s` : '--'
   }`;
 
-  kvProto.textContent = `${tel.assembler.activeProfile ?? '--'} / msg=${tel.assembler.msgId ?? '--'}`;
-  telBlocks.textContent = `${tel.assembler.receivedCount} / ${tel.assembler.totalBlocks}`;
-  telRs.textContent = `${tel.assembler.lastErrorsCorrected} B`;
+  kvProto.textContent = `v${WIRE_VERSION} / ${receiver.frameBytes !== null ? `${receiver.frameBytes} B` : '--'}`;
+  telBlocks.textContent = `${receiver.receivedBlocks} / ${receiver.totalBlocks}`;
+  telProgress.textContent = `${Math.round(receiver.progress * 100)}% / ${receiver.collectedSlots}`;
   kvTotals.textContent = `${meta.totalFrames} f / ${meta.totalSlots} sl`;
 
   // Progress arc
-  const frac =
-    tel.assembler.totalBlocks > 0
-      ? tel.assembler.receivedCount / tel.assembler.totalBlocks
-      : 0;
-  scanProgressArc.style.strokeDashoffset = String(641 * (1 - frac));
-  scanProgressArc.style.stroke = tel.assembler.complete ? '#34c759' : '#0a84ff';
+  scanProgressArc.style.strokeDashoffset = String(641 * (1 - receiver.progress));
+  scanProgressArc.style.stroke = receiver.complete ? '#34c759' : '#0a84ff';
 
   // Block pills
-  if (tel.assembler.totalBlocks > 0 && scanBlockPills.children.length !== tel.assembler.totalBlocks) {
+  if (receiver.totalBlocks > 0 && scanBlockPills.children.length !== receiver.totalBlocks) {
     scanBlockPills.innerHTML = '';
-    for (let i = 0; i < tel.assembler.totalBlocks; i++) {
+    for (let i = 0; i < receiver.totalBlocks; i++) {
       const pill = document.createElement('span');
       pill.className = 'block-pill';
       scanBlockPills.appendChild(pill);
     }
   }
-  tel.assembler.receivedMask.forEach((ok, idx) => {
-    const el = scanBlockPills.children[idx];
-    if (el) el.classList.toggle('ok', ok);
-  });
+  for (let i = 0; i < scanBlockPills.children.length; i++) {
+    scanBlockPills.children[i].classList.toggle('ok', i < receiver.receivedBlocks);
+  }
 
-  if (tel.assembler.complete && tel.assembler.text !== null) {
-    lastDecodedText = tel.assembler.text;
+  if (receiver.complete && receiver.text !== null) {
+    lastDecodedText = receiver.text;
     viewfinderWrap.classList.remove('locking');
     viewfinderWrap.classList.add('done');
     scanStatusBadge.textContent = '復号完了';
@@ -634,8 +588,8 @@ function updateScanDiagnosticsUi(tel: FrameTelemetry, meta: ScannerFrameMeta): v
     scanStatusBadge.textContent = '受信中';
     scanStatusBadge.className = 'status-badge locked';
     scanHint.textContent =
-      tel.assembler.totalBlocks > 1
-        ? `受信中 (${tel.assembler.receivedCount}/${tel.assembler.totalBlocks}) — SNR ${tel.pilotSnr.toFixed(2)}`
+      receiver.totalBlocks > 1
+        ? `受信中 (${receiver.receivedBlocks}/${receiver.totalBlocks}) — SNR ${tel.pilotSnr.toFixed(2)}`
         : `パイロットロック完了 — SNR ${tel.pilotSnr.toFixed(2)}`;
   } else if (tel.ellipse.valid) {
     viewfinderWrap.classList.remove('locking', 'done');
@@ -656,14 +610,14 @@ const scanner = new CameraScannerController(scanVideo, {
     lastStreamInfo = info;
     resetScanDiagnostics();
     kvRes.textContent = `${info.videoWidth}×${info.videoHeight} @ ${info.frameRate ? `${info.frameRate.toFixed(0)}fps` : '?'} (${info.facingMode ?? '?'})`;
-    kvUnwarp.textContent = info.gpuPolarAvailable ? 'GPU Polar Ready' : 'CPU ROI Only';
+    kvUnwarp.textContent = info.gpuCropAvailable ? 'GPU' : 'Canvas2D';
     kvTrack.textContent = `${info.focusMode ?? '-'} / ${info.exposureMode ?? '-'} / ${info.whiteBalanceMode ?? '-'}`;
     btnStartScan.disabled = true;
     btnStopScan.disabled = false;
     scanStatusBadge.textContent = 'スキャン中';
     scanStatusBadge.className = 'status-badge';
     appendLog(
-      `Camera started: ${info.videoWidth}x${info.videoHeight} @ ${info.frameRate ?? '?'}fps, GPU=${info.gpuPolarAvailable}, rVFC=${info.rvfcSupported}`
+      `Camera started: ${info.videoWidth}x${info.videoHeight} @ ${info.frameRate ?? '?'}fps, GPU=${info.gpuCropAvailable}, rVFC=${info.rvfcSupported}`
     );
   },
   onStop: () => {
@@ -700,7 +654,7 @@ btnResetScan.addEventListener('click', () => {
   telRot.textContent = '--°';
   telSnr.textContent = '0.00';
   telBlocks.textContent = '0 / 0';
-  telRs.textContent = '0 B';
+  telProgress.textContent = '0% / 0';
   kvAmp.textContent = '--';
   kvLockStats.textContent = '--';
   kvTiming.textContent = '--';
@@ -741,8 +695,8 @@ btnClearLog.addEventListener('click', () => {
 
 // Initialize empty charts
 drawTelemetrySparkline(chartSparklineCtx, chartSparkline.width, chartSparkline.height, telemetryHistory);
-drawPilotRingProfile(chartPilotRingCtx, chartPilotRing.width, chartPilotRing.height, new Float32Array(0), 0, false);
-drawZoneDiffBars(chartZoneBarsCtx, chartZoneBars.width, chartZoneBars.height, new Float32Array(0));
+drawCellMap(chartCellMapCtx, chartCellMap.width, chartCellMap.height, NO_SLOT);
+drawCellBars(chartCellBarsCtx, chartCellBars.width, chartCellBars.height, NO_SLOT);
 
 // ============================================================
 // TAB 3: LOOPBACK SIMULATOR
@@ -751,8 +705,8 @@ const simCamCanvas = document.getElementById('sim-camera-canvas') as HTMLCanvasE
 const simCamCtx = simCamCanvas.getContext('2d')!;
 const simHudCanvas = document.getElementById('sim-hud-canvas') as HTMLCanvasElement;
 const simHudCtx = simHudCanvas.getContext('2d')!;
-const simPilotCanvas = document.getElementById('sim-pilot-canvas') as HTMLCanvasElement;
-const simPilotCtx = simPilotCanvas.getContext('2d')!;
+const simCellsCanvas = document.getElementById('sim-cells-canvas') as HTMLCanvasElement;
+const simCellsCtx = simCellsCanvas.getContext('2d')!;
 
 const btnSimToggle = document.getElementById('btn-sim-toggle') as HTMLButtonElement;
 const btnSimReset = document.getElementById('btn-sim-reset') as HTMLButtonElement;
@@ -771,7 +725,7 @@ const simTelRot = document.getElementById('sim-tel-rot') as HTMLElement;
 const simTelSnr = document.getElementById('sim-tel-snr') as HTMLElement;
 const simTelAmp = document.getElementById('sim-tel-amp') as HTMLElement;
 const simTelBlocks = document.getElementById('sim-tel-blocks') as HTMLElement;
-const simTelRs = document.getElementById('sim-tel-rs') as HTMLElement;
+const simTelProgress = document.getElementById('sim-tel-progress') as HTMLElement;
 const simTelTime = document.getElementById('sim-tel-time') as HTMLElement;
 const simOutput = document.getElementById('sim-output') as HTMLPreElement;
 
@@ -828,7 +782,7 @@ let simStartMs = 0;
 let simClockMs = 137;
 let simFrameCount = 0;
 let simLastTel: FrameTelemetry | null = null;
-const simDecoder = new ParticleCloudDecoder(DEFAULT_SLOT_DURATION_MS);
+const simDecoder = new ParticleCloudDecoder();
 
 function resetSim(): void {
   simDecoder.reset();
@@ -861,25 +815,7 @@ btnCopySimJson.addEventListener('click', () => {
     },
     simFrames: simFrameCount,
     simElapsedSec: Number(((simClockMs - 137) / 1000).toFixed(3)),
-    latestTelemetry: simLastTel
-      ? {
-          ellipse: simLastTel.ellipse,
-          rotationDeg: Number(simLastTel.rotationDeg.toFixed(2)),
-          pilotSnr: Number(simLastTel.pilotSnr.toFixed(3)),
-          pilotLocked: simLastTel.pilotLocked,
-          pilotAmp: simLastTel.pilotAmp !== undefined ? Number(simLastTel.pilotAmp.toFixed(4)) : null,
-          onesRatio: simLastTel.onesRatio !== undefined ? Number(simLastTel.onesRatio.toFixed(3)) : null,
-          ringStats: simLastTel.ringStats?.map((r) => ({
-            ring: r.ring,
-            zones: r.zones,
-            meanAbsLlr: Number(r.meanAbsLlr.toFixed(4)),
-            meanDiffMag: Number(r.meanDiffMag.toFixed(4)),
-            meanValidRatio: Number(r.meanValidRatio.toFixed(3)),
-            onesRatio: Number(r.onesRatio.toFixed(3)),
-          })) ?? null,
-          assembler: simLastTel.assembler,
-        }
-      : null,
+    latestTelemetry: simLastTel ? telemetryJson(simLastTel) : null,
   };
   void copyTextWithFeedback(btnCopySimJson, JSON.stringify(payload, null, 2));
 });
@@ -889,7 +825,7 @@ function startSimInterval(): void {
   const fps = Number(simFpsSelect.value) || 30;
   const intervalMs = Math.max(16, Math.round(1000 / fps));
 
-  simTimer = window.setInterval(async () => {
+  simTimer = window.setInterval(() => {
     if (!activeEncoded || !simRunning || simBusy) return;
     simBusy = true;
     try {
@@ -898,7 +834,7 @@ function startSimInterval(): void {
       simFrameCount++;
 
       const rgba = synthesizeCameraFrame(activeEncoded, simClockMs, {
-        slotDurationMs: DEFAULT_SLOT_DURATION_MS,
+        slotDurationMs: slotDurationMs(),
         rotationDeg: Number(simRot.value),
         tiltDeg: Number(simTilt.value),
         tremorPx: Number(simTremor.value) / 10,
@@ -913,30 +849,23 @@ function startSimInterval(): void {
       const imgData = new ImageData(new Uint8ClampedArray(rgba), ROI_SIZE, ROI_SIZE);
       simCamCtx.putImageData(imgData, 0, 0);
 
-      const tel = await simDecoder.processFrame(rgba, simClockMs);
+      const tel = simDecoder.processFrame(rgba, simClockMs);
       simLastTel = tel;
 
       simHudCtx.fillStyle = '#0c0f18';
       simHudCtx.fillRect(0, 0, ROI_SIZE, ROI_SIZE);
       drawDebugHud(simHudCtx, ROI_SIZE, ROI_SIZE, tel, false);
-      drawPilotRingProfile(
-        simPilotCtx,
-        simPilotCanvas.width,
-        simPilotCanvas.height,
-        tel.pilotRingDiff,
-        tel.rotationDeg,
-        tel.pilotLocked
-      );
+      drawCellMap(simCellsCtx, simCellsCanvas.width, simCellsCanvas.height, tel.slotLlr);
 
       simTelRot.textContent = tel.pilotLocked ? `${tel.rotationDeg.toFixed(1)}°` : '--°';
       simTelSnr.textContent = tel.pilotSnr.toFixed(2);
-      simTelAmp.textContent = (tel.pilotAmp ?? 0).toFixed(3);
-      simTelBlocks.textContent = `${tel.assembler.receivedCount} / ${tel.assembler.totalBlocks}`;
-      simTelRs.textContent = `${tel.assembler.lastErrorsCorrected} B`;
+      simTelAmp.textContent = tel.pilotAmp.toFixed(3);
+      simTelBlocks.textContent = `${tel.receiver.receivedBlocks} / ${tel.receiver.totalBlocks}`;
+      simTelProgress.textContent = `${Math.round(tel.receiver.progress * 100)}%`;
       simTelTime.textContent = `${((performance.now() - simStartMs) / 1000).toFixed(1)}s`;
 
-      if (tel.assembler.complete && tel.assembler.text !== null) {
-        simOutput.textContent = tel.assembler.text;
+      if (tel.receiver.complete && tel.receiver.text !== null) {
+        simOutput.textContent = tel.receiver.text;
         simStatus.textContent = '復号完了！';
         simStatus.className = 'status-badge done';
       }

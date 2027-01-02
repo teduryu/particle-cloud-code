@@ -50,18 +50,18 @@
 
             <div class="preset-row" aria-label="テストペイロードプリセット">
               <button class="chip-btn" type="button" data-payload="https://teduryu.github.io/particle-cloud-code/">標準URL</button>
-              <button class="chip-btn" type="button" data-payload="HELLO-PCC-V5.3!">短文ASCII (15B)</button>
+              <button class="chip-btn" type="button" data-payload="HELLO-PCC-V6.0!">短文ASCII (15B)</button>
               <button class="chip-btn" type="button" data-payload="こんにちは！パーティクルクラウド検証テスト">日本語UTF-8</button>
-              <button class="chip-btn" type="button" data-payload="https://teduryu.github.io/particle-cloud-code/?session=dev-bench-01&amp;mode=multiblock&amp;note=長いテキストを複数ブロックとRS誤り訂正で転送するマルチブロック検証ペイロードです">長文マルチブロック</button>
+              <button class="chip-btn" type="button" data-payload="https://teduryu.github.io/particle-cloud-code/?session=dev-bench-01&amp;mode=multiblock&amp;note=長いテキストを転送する検証ペイロードです。1フレームに収まらない文章は128バイトのブロックに分けて送ります。受信側はどのスロットから見始めても、集まった分から順に復号します。途中で反射や手ぶれがあっても、読めたマスだけを使って続きから積み上げます。">長文マルチブロック</button>
             </div>
 
             <div class="stats-row" id="emit-stats">
               <span class="stat-pill" id="stat-bytes">0 B</span>
-              <span class="stat-pill" id="stat-profile">profile: --</span>
+              <span class="stat-pill" id="stat-profile">フレーム --</span>
               <span class="stat-pill" id="stat-blocks">0 ブロック</span>
-              <span class="stat-pill" id="stat-slots">0 slots</span>
-              <span class="stat-pill" id="stat-eta">推定 0.0 秒</span>
-              <span class="stat-pill" id="stat-carousel">Block 1 / 1</span>
+              <span class="stat-pill" id="stat-slots">0 スロット</span>
+              <span class="stat-pill" id="stat-eta">最短 0.0 秒</span>
+              <span class="stat-pill" id="stat-carousel">スロット 1 / 1</span>
             </div>
 
             <div class="controls-grid">
@@ -73,8 +73,12 @@
                 </select>
               </div>
               <div class="control-item">
-                <label for="opt-chroma">色度変調深度: <strong id="val-chroma">100%</strong></label>
-                <input id="opt-chroma" type="range" min="30" max="100" value="100" />
+                <label for="opt-chroma">色度変調深度: <strong id="val-chroma">60%</strong></label>
+                <input id="opt-chroma" type="range" min="30" max="100" value="60" />
+              </div>
+              <div class="control-item">
+                <label for="opt-slot">切り替えの速さ</label>
+                <select id="opt-slot"></select>
               </div>
               <div class="control-item">
                 <label for="opt-lum">輝度アシスト (WCAG≤4%): <strong id="val-lum">0.0%</strong></label>
@@ -142,10 +146,10 @@
               <canvas id="chart-sparkline" width="360" height="112"></canvas>
             </div>
             <div class="viz-card">
-              <canvas id="chart-pilot-ring" width="360" height="112"></canvas>
+              <canvas id="chart-cell-map" width="360" height="112"></canvas>
             </div>
             <div class="viz-card">
-              <canvas id="chart-zone-bars" width="360" height="112"></canvas>
+              <canvas id="chart-cell-bars" width="360" height="112"></canvas>
             </div>
           </div>
 
@@ -156,7 +160,7 @@
               <dl class="kv-list">
                 <dt>解像度</dt><dd id="kv-res">--</dd>
                 <dt>実測FPS / Slots/s</dt><dd id="kv-fps">0.0 / 0.0</dd>
-                <dt>Unwarp方式</dt><dd id="kv-unwarp">--</dd>
+                <dt>切り出し</dt><dd id="kv-unwarp">--</dd>
                 <dt>キャプチャ / Drop</dt><dd id="kv-capture">--</dd>
                 <dt>AF / AE / WB</dt><dd id="kv-track">--</dd>
               </dl>
@@ -178,19 +182,19 @@
               <dl class="kv-list">
                 <dt>回転ロック</dt><dd id="tel-rot">--°</dd>
                 <dt>SNR (現在/平均/最大)</dt><dd id="tel-snr">0.00</dd>
-                <dt>Pilot Amp / 1s比</dt><dd id="kv-amp">--</dd>
+                <dt>Pilot Amp / スロット長</dt><dd id="kv-amp">--</dd>
                 <dt>ロック率 / 回転σ</dt><dd id="kv-lock-stats">--</dd>
                 <dt>TTFL / TTFD</dt><dd id="kv-timing">--</dd>
               </dl>
             </div>
 
             <div class="diag-card">
-              <h3>プロトコル / RS</h3>
+              <h3>プロトコル</h3>
               <dl class="kv-list">
                 <dt>ステータス</dt><dd><span class="status-badge" id="scan-status-badge">待機中</span></dd>
-                <dt>Profile / msgId</dt><dd id="kv-proto">--</dd>
+                <dt>形式 / フレーム</dt><dd id="kv-proto">--</dd>
                 <dt>ブロック受信</dt><dd id="tel-blocks">0 / 0</dd>
-                <dt>最終RS訂正</dt><dd id="tel-rs">0 B</dd>
+                <dt>進み / 集めたスロット</dt><dd id="tel-progress">0% / 0</dd>
                 <dt>累計フレーム/スロット</dt><dd id="kv-totals">0 / 0</dd>
               </dl>
             </div>
@@ -226,14 +230,14 @@
               <p class="mini-note">回転・傾斜・手ブレ・Night Shift・反射グレア・ノイズを合成</p>
             </div>
             <div class="sim-view-card">
-              <h3>クロマ時間差分ヒートマップ</h3>
+              <h3>検出した円と区画</h3>
               <canvas id="sim-hud-canvas" width="128" height="128"></canvas>
-              <p class="mini-note">黄枠＝4パイロット / 青・赤＝32データゾーン</p>
+              <p class="mini-note">黄枠＝8パイロット / 青・赤＝58データ区画</p>
             </div>
             <div class="sim-view-card">
-              <h3>120-bin パイロット波形</h3>
-              <canvas id="sim-pilot-canvas" width="210" height="210"></canvas>
-              <p class="mini-note">黄縦線＝検出回転角の4パイロット位置</p>
+              <h3>最新スロットの読み取り</h3>
+              <canvas id="sim-cells-canvas" width="210" height="210"></canvas>
+              <p class="mini-note">色が薄い区画ほど自信がない（反射など）</p>
             </div>
           </div>
 
@@ -291,8 +295,8 @@
               <span>推定回転: <strong id="sim-tel-rot">--°</strong></span>
               <span>パイロットSNR: <strong id="sim-tel-snr">0.0</strong></span>
               <span>Amp: <strong id="sim-tel-amp">0.000</strong></span>
-              <span>進捗: <strong id="sim-tel-blocks">0 / 0</strong></span>
-              <span>RS訂正: <strong id="sim-tel-rs">0 B</strong></span>
+              <span>ブロック: <strong id="sim-tel-blocks">0 / 0</strong></span>
+              <span>進み: <strong id="sim-tel-progress">0%</strong></span>
               <span>経過: <strong id="sim-tel-time">0.0s</strong></span>
             </div>
             <pre class="decoded-output" id="sim-output">送信設定タブの文字列を擬似光学チャネル経由でリアルタイム復号します</pre>

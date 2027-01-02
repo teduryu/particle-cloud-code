@@ -480,32 +480,6 @@ export function fitEllipseHalirFlusserIrls(
 }
 
 /**
- * Exact 1D Möbius projective boost composition along the ellipse minor axis:
- * k_total = (k1 + k2) / (1 + k1 * k2), clamped to safe physical bounds [-0.50, +0.50].
- */
-export function composeProjectiveBoost(k1: number, k2: number): number {
-  const denom = 1 + k1 * k2;
-  const k = Math.abs(denom) > 1e-6 ? (k1 + k2) / denom : k1;
-  return Math.max(-0.5, Math.min(0.5, k));
-}
-
-/**
- * Compute true projected canonical origin (u=0, v=0) in image ROI pixels from
- * ellipse geometric midpoint (cx, cy), semi-minor axis b, major-axis angle phi, and projective boost k.
- */
-export function projectiveTrueCenter(
-  cx: number,
-  cy: number,
-  b: number,
-  phi: number,
-  k: number,
-  out: Float64Array
-): void {
-  out[0] = cx + Math.sin(phi) * b * k;
-  out[1] = cy - Math.cos(phi) * b * k;
-}
-
-/**
  * Inverse projective homography in ellipse principal frame:
  * Maps ellipse-normalized (xe, ye) -> canonical disk principal coordinates (uD, vD).
  * Exact inverse of pinhole tilted-circle projection (maps unit circle onto unit circle).
