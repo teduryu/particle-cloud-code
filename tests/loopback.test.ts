@@ -388,4 +388,49 @@ describe('Phase 1 Synthetic Optical Channel Loopback', () => {
     expect(tracker.getProjKConfidence()).toBeLessThan(0.5);
     expect(Math.abs(tracker.getProjK())).toBeLessThan(Math.abs(lockedK));
   });
+
+  it('normalizes Ring 0/1/2 LLRs onto a unified dimensionless scale within [-2.5, 2.5]', async () => {
+    const encoded = await encodeMessage('PHASE1-LLR-NORM-CHECK');
+    const decoder = new ParticleCloudDecoder();
+    const rng = mulberry32(4242);
+    const frameDt = 1000 / 30;
+    let timeMs = 100;
+
+    let lockedSlots = 0;
+    const ringSum = [0, 0, 0];
+    let maxAbsLlrSeen = 0;
+
+    for (let f = 0; f < 60; f++) {
+      timeMs += frameDt;
+      const rgba = synthesizeCameraFrame(
+        encoded,
+        timeMs,
+        { rotationDeg: 18, tiltDeg: 12, tremorPx: 1.0, noiseSigma: 3, theme: 'light' },
+        rng
+      );
+      const tel = await decoder.processFrame(rgba, timeMs);
+      if (tel.pilotLocked && tel.slotFired && tel.ringStats) {
+        lockedSlots++;
+        for (let r = 0; r < 3; r++) {
+          ringSum[r] += tel.ringStats[r].meanAbsLlr;
+          if (tel.ringStats[r].meanAbsLlr > maxAbsLlrSeen) {
+            maxAbsLlrSeen = tel.ringStats[r].meanAbsLlr;
+          }
+        }
+      }
+    }
+
+    expect(lockedSlots).toBeGreaterThanOrEqual(8);
+    const r0 = ringSum[0] / lockedSlots;
+    const r1 = ringSum[1] / lockedSlots;
+    const r2 = ringSum[2] / lockedSlots;
+    expect(maxAbsLlrSeen).toBeLessThanOrEqual(2.5);
+    expect(r0).toBeGreaterThan(0.25);
+    expect(r1).toBeGreaterThan(0.25);
+    expect(r2).toBeGreaterThan(0.25);
+    // R0/R2 meanAbsLlr ratio must be equalized near 1.0 (not 2.2x+ raw amplitude disparity)
+    const r0ToR2 = r0 / r2;
+    expect(r0ToR2).toBeGreaterThan(0.6);
+    expect(r0ToR2).toBeLessThan(1.5);
+  });
 });

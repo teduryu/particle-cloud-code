@@ -71,7 +71,7 @@ export function drawDebugHud(
       ctx.stroke();
     } else {
       const val = tel.zoneDiffs[z.id] || 0;
-      const mag = Math.min(1, Math.abs(val) * 5.0);
+      const mag = Math.min(1, Math.abs(val) / 2.0);
       ctx.fillStyle =
         val >= 0
           ? `rgba(10, 132, 255, ${(0.25 + 0.75 * mag).toFixed(2)})`
@@ -203,7 +203,7 @@ export function drawZoneDiffBars(
   ctx.stroke();
 
   const count = DATA_ZONE_LIST.length;
-  let peak = 0.04;
+  let peak = 1.0;
   for (const z of DATA_ZONE_LIST) {
     const a = Math.abs(zoneDiffs[z.id] || 0);
     if (a > peak) peak = a;
@@ -226,7 +226,7 @@ export function drawZoneDiffBars(
 
   ctx.fillStyle = 'rgba(235, 235, 245, 0.65)';
   ctx.font = '600 9px ui-monospace, SFMono-Regular, Menlo, monospace';
-  ctx.fillText(`32 Data Zones Diff (peak ${peak.toFixed(3)})`, 6, 12);
+  ctx.fillText(`32 Data Zones LLR (peak ${peak.toFixed(2)})`, 6, 12);
   ctx.restore();
 }
 

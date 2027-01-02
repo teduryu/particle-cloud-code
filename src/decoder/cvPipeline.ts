@@ -613,10 +613,11 @@ export class ParticleCloudDecoder {
   private readonly zoneExtInit = new Uint8Array(TOTAL_ZONES);
   private readonly ringAmpEma = new Float32Array(3);
   private readonly ringAmpInit = new Uint8Array(3);
-  private readonly zoneDcEma = new Float32Array(TOTAL_ZONES);
-  private readonly zoneDcFlipCount = new Uint8Array(TOTAL_ZONES);
+  private readonly ringBiasScale = new Float32Array([1, 1, 1]);
+  private readonly ringOnesEma = new Float32Array([0.5, 0.5, 0.5]);
+  private readonly ringOnesSlots = new Uint16Array(3);
+  private readonly ringActiveCounts = new Uint8Array(3);
   private readonly dataDiffMag = new Float32Array(DATA_ZONES);
-  private readonly dataPairMid = new Float32Array(DATA_ZONES);
   private readonly dataValidRatio = new Float32Array(DATA_ZONES);
   private readonly dataGlareScale = new Float32Array(DATA_ZONES);
 
@@ -692,9 +693,12 @@ export class ParticleCloudDecoder {
     this.pilotAmpEma = 0.05;
     this.zoneMaxEma.fill(0);
     this.zoneExtInit.fill(0);
+    this.ringAmpEma.fill(0);
     this.ringAmpInit.fill(0);
-    this.zoneDcEma.fill(0);
-    this.zoneDcFlipCount.fill(0);
+    this.ringBiasScale.fill(1);
+    this.ringOnesEma.fill(0.5);
+    this.ringOnesSlots.fill(0);
+    this.ringActiveCounts.fill(0);
   }
 
   private allocFrameSlot(timeMs: number): BufferedFrame {
@@ -837,8 +841,8 @@ export class ParticleCloudDecoder {
           const est = this.tukeyOut[0];
           const sigma = this.tukeyOut[1];
           sigOut[bin] = est;
-          // Reliability weight: scales with valid pixel fraction and inverse robust variance
-          wOut[bin] = validRatio / (1 + sigma * sigma * 100);
+          // Reliability weight: scales with valid pixel fraction and inverse robust variance (k=40 avoids over-penalizing Ring-0 caustic contrast)
+          wOut[bin] = validRatio / (1 + sigma * sigma * 40);
         }
       }
     }
@@ -882,7 +886,7 @@ export class ParticleCloudDecoder {
           const est = this.tukeyOut[0];
           const sigma = this.tukeyOut[1];
           sigOut[bin] = est;
-          wOut[bin] = validRatio / (1 + sigma * sigma * 100);
+          wOut[bin] = validRatio / (1 + sigma * sigma * 40);
         }
       }
     }
@@ -1049,9 +1053,7 @@ export class ParticleCloudDecoder {
         const prevVal = this.zonePrev[z] / wSum;
         const currVal = this.zoneCurr[z] / wSum;
         const diffMag = Math.abs(currVal - prevVal);
-        const pairMid = 0.5 * (currVal + prevVal);
         this.dataDiffMag[i] = diffMag;
-        this.dataPairMid[i] = pairMid;
 
         // Glare-washout erasure: when a zone's local chroma depth collapses relative to
         // the outer pilots (even under Night Shift where |pilotDcEma|≈0.015), attenuate or
@@ -1109,13 +1111,15 @@ export class ParticleCloudDecoder {
         const refAmp = r === 0 ? refAmp0 : r === 1 ? refAmp1 : refAmp2;
         const bandOtsu = r === 2 ? otsuMidR2 : otsuMidR01;
         const emaHalf = this.zoneExtInit[z] ? 0.5 * this.zoneMaxEma[z] : 0.85 * refAmp;
-        const rawHalf = bandOtsu > 0 ? 0.50 * bandOtsu + 0.50 * emaHalf : emaHalf;
+        const rawHalf = (bandOtsu > 0 ? 0.50 * bandOtsu + 0.50 * emaHalf : emaHalf) * this.ringBiasScale[r];
         const localHalfStep = Math.max(
           refAmp * 0.28,
-          Math.min(refAmp * 2.40, rawHalf)
+          Math.min(refAmp * 2.10, rawHalf)
         );
-        // Use 100% DC-free envelope LLR (immune to real-camera AE/AWB/flicker -δ²/A drift bias)
-        const rawLlr = diffMag - localHalfStep;
+        // Dimensionless, ring-equalized DC-free envelope LLR: normalize by per-ring refAmp
+        // so R0/R1/R2 share a unified scale while preserving within-ring zone reliability for Chase-7 & GMD.
+        const normDenom = Math.max(refAmp, 0.004);
+        const rawLlr = Math.max(-2.5, Math.min(2.5, (diffMag - localHalfStep) / normDenom));
         const llr = rawLlr * validRatio * glareScale;
         this.zoneDiffs[z] = llr;
         if (glareScale > 0) {
@@ -1149,6 +1153,9 @@ export class ParticleCloudDecoder {
     this.ringStatsOut[2].meanDiffMag = r2Act > 0 ? r2Diff / r2Act : 0;
     this.ringStatsOut[2].meanValidRatio = r2Tot > 0 ? r2Val / r2Tot : 0;
     this.ringStatsOut[2].onesRatio = r2Act > 0 ? r2One / r2Act : 0;
+    this.ringActiveCounts[0] = r0Act;
+    this.ringActiveCounts[1] = r1Act;
+    this.ringActiveCounts[2] = r2Act;
   }
 
   private handleEllipseLoss(): void {
@@ -1161,6 +1168,7 @@ export class ParticleCloudDecoder {
     this.rotDisagreeStreak = 0;
     this.softSlotHead = 0;
     this.softSlotCount = 0;
+    this.prevZoneDiffs.fill(0);
     this.pllTracker.resetCrossing();
     if (this.invalidEllipseStreak >= 2) {
       this.frameHead = 0;
@@ -1170,7 +1178,10 @@ export class ParticleCloudDecoder {
       this.pilotDcInitialized = false;
       this.zoneExtInit.fill(0);
       this.ringAmpInit.fill(0);
-      this.zoneDcFlipCount.fill(0);
+      this.ringBiasScale.fill(1);
+      this.ringOnesEma.fill(0.5);
+      this.ringOnesSlots.fill(0);
+      this.ringActiveCounts.fill(0);
     }
   }
 
@@ -1448,7 +1459,11 @@ export class ParticleCloudDecoder {
       this.pilotDcInitialized = false;
       this.zoneExtInit.fill(0);
       this.ringAmpInit.fill(0);
-      this.zoneDcFlipCount.fill(0);
+      this.ringBiasScale.fill(1);
+      this.ringOnesEma.fill(0.5);
+      this.ringOnesSlots.fill(0);
+      this.ringActiveCounts.fill(0);
+      this.prevZoneDiffs.fill(0);
       this.softSlotHead = 0;
       this.softSlotCount = 0;
       this.lockAcquireStreak = 0;
@@ -1792,10 +1807,14 @@ export class ParticleCloudDecoder {
           this.lockedThetaRad = candidateTheta;
           this.rotJumpStreak = 0;
           this.rotDisagreeStreak = 0;
-          // Zones have rotated onto new physical sectors; clear per-zone DC/envelope & soft-slot history
+          // Zones have rotated onto new physical sectors; clear per-zone/ring envelope & soft-slot history
           this.zoneExtInit.fill(0);
           this.ringAmpInit.fill(0);
-          this.zoneDcFlipCount.fill(0);
+          this.ringBiasScale.fill(1);
+          this.ringOnesEma.fill(0.5);
+          this.ringOnesSlots.fill(0);
+          this.ringActiveCounts.fill(0);
+          this.prevZoneDiffs.fill(0);
           this.softSlotHead = 0;
           this.softSlotCount = 0;
         } else {
@@ -1907,6 +1926,13 @@ export class ParticleCloudDecoder {
             this.lowSnrStreak = 0;
             this.rotJumpStreak = 0;
             this.rotDisagreeStreak = 0;
+            this.zoneExtInit.fill(0);
+            this.ringAmpInit.fill(0);
+            this.ringBiasScale.fill(1);
+            this.ringOnesEma.fill(0.5);
+            this.ringOnesSlots.fill(0);
+            this.ringActiveCounts.fill(0);
+            this.prevZoneDiffs.fill(0);
             this.softSlotHead = 0;
             this.softSlotCount = 0;
             for (let s = 0; s < PILOT_BINS; s++) this.rotationPowerEma[s] *= 0.25;
@@ -1930,7 +1956,11 @@ export class ParticleCloudDecoder {
               this.rotJumpStreak = 0;
               this.zoneExtInit.fill(0);
               this.ringAmpInit.fill(0);
-              this.zoneDcFlipCount.fill(0);
+              this.ringBiasScale.fill(1);
+              this.ringOnesEma.fill(0.5);
+              this.ringOnesSlots.fill(0);
+              this.ringActiveCounts.fill(0);
+              this.prevZoneDiffs.fill(0);
               this.softSlotHead = 0;
               this.softSlotCount = 0;
             }
@@ -1938,49 +1968,55 @@ export class ParticleCloudDecoder {
         }
       }
 
-      // Update per-ring amplitude reference (10Hz) so R0/R1/R2 envelopes track each ring's true modulation depth
+      // Update per-ring amplitude reference & Robbins-Monro sign-balance multiplier strictly once per slot (10Hz)
       const slotPilotAmp = Math.max(0.004, this.pilotAmpEma);
       for (let r = 0; r < 3; r++) {
-        const m = this.ringStatsOut[r].meanDiffMag;
-        if (m > 0.002) {
-          const clampedR = Math.max(0.45 * slotPilotAmp, Math.min(2.50 * slotPilotAmp, m));
+        const rs = this.ringStatsOut[r];
+        const minActive = r === 0 ? 1 : 2;
+        if (rs.meanDiffMag > 0.002 && this.ringActiveCounts[r] >= minActive) {
+          const clampedR = Math.max(0.35 * slotPilotAmp, Math.min(3.00 * slotPilotAmp, rs.meanDiffMag));
           if (!this.ringAmpInit[r]) {
             this.ringAmpEma[r] = clampedR;
             this.ringAmpInit[r] = 1;
           } else {
             this.ringAmpEma[r] = 0.78 * this.ringAmpEma[r] + 0.22 * clampedR;
           }
+          // Multi-slot smoothed deadband Robbins-Monro bias correction (locked-only, >=12 slots warmup):
+          // ignores unlocked transients and single-block bit-pattern variance while smoothly
+          // eliminating persistent ring-level 0/1 skew (e.g. attenuated Ring-2 0.431 -> ~0.48-0.50).
+          if (this.pilotLocked) {
+            if (this.ringOnesSlots[r] < 65535) this.ringOnesSlots[r]++;
+            this.ringOnesEma[r] = 0.92 * this.ringOnesEma[r] + 0.08 * rs.onesRatio;
+            if (this.ringOnesSlots[r] >= 12) {
+              const emaSkew = this.ringOnesEma[r] - 0.5;
+              if (Math.abs(emaSkew) > 0.05) {
+                const adj = (emaSkew - Math.sign(emaSkew) * 0.05) * 0.25;
+                this.ringBiasScale[r] = Math.max(0.75, Math.min(1.25, this.ringBiasScale[r] + adj));
+              } else {
+                this.ringBiasScale[r] = 0.98 * this.ringBiasScale[r] + 0.02;
+              }
+            }
+          }
         }
       }
 
-      // Update per-zone envelope (zoneMaxEma) and DC midpoint (zoneDcEma) strictly once per slot (10Hz)
+      // Update per-zone spatial envelope (zoneMaxEma) strictly once per slot (10Hz)
       for (let i = 0; i < DATA_ZONES; i++) {
         if (this.dataValidRatio[i] >= 0.12) {
           const dz = DATA_ZONE_LIST[i];
           const z = dz.id;
           const r = dz.ring;
           const refAmp = this.ringAmpInit[r] ? Math.max(0.004, this.ringAmpEma[r]) : slotPilotAmp;
-          const flipThresh = Math.max(0.003, refAmp * 0.65);
           const diffMag = this.dataDiffMag[i];
-          const clampedObs = Math.max(0.60 * refAmp, Math.min(4.00 * refAmp, diffMag));
+          const clampedObs = Math.max(0.60 * refAmp, Math.min(3.50 * refAmp, diffMag));
           if (!this.zoneExtInit[z]) {
             this.zoneMaxEma[z] = 1.65 * refAmp;
-            this.zoneDcEma[z] = this.dataPairMid[i];
-            this.zoneDcFlipCount[z] = 0;
             this.zoneExtInit[z] = 1;
           } else if (diffMag > this.zoneMaxEma[z]) {
             this.zoneMaxEma[z] = 0.86 * this.zoneMaxEma[z] + 0.14 * clampedObs;
           } else {
             const target = Math.max(clampedObs, 0.68 * refAmp);
             this.zoneMaxEma[z] = 0.86 * this.zoneMaxEma[z] + 0.14 * target;
-          }
-          if (this.dataGlareScale[i] >= 0.25 && diffMag > flipThresh) {
-            if (this.zoneDcFlipCount[z] === 0) {
-              this.zoneDcEma[z] = this.dataPairMid[i];
-            } else {
-              this.zoneDcEma[z] = 0.65 * this.zoneDcEma[z] + 0.35 * this.dataPairMid[i];
-            }
-            if (this.zoneDcFlipCount[z] < 255) this.zoneDcFlipCount[z]++;
           }
         }
       }
