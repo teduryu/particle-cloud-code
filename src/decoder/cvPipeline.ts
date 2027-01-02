@@ -41,7 +41,9 @@ export interface FrameTelemetry {
   pilotLocked: boolean;
   slotFired: boolean;
   assembler: AssemblerStatus;
+  /** Borrowed zero-GC scratch view valid until the next processFrame/processPolarFrame call. */
   zoneDiffs: Float32Array;
+  /** Borrowed zero-GC scratch view valid until the next processFrame/processPolarFrame call. */
   pilotRingDiff: Float32Array;
 }
 
@@ -80,19 +82,31 @@ function medianSorted(arr: Float32Array, n: number): number {
   return (n & 1) === 1 ? arr[mid] : 0.5 * (arr[mid - 1] + arr[mid]);
 }
 
+const UNLOCKED_CAROUSEL_PERIODS = [8, 16, 24] as const;
+
 /**
  * Zero-allocation 1-pass Median + MAD + Tukey Biweight robust estimator (c = 4.685).
- * Automatically falls back to median/mean when MAD ≈ 0 or sample count < 4.
+ * Writes [est, sigma] into `outPair`. Falls back to median when MAD ≈ 0 or n < 4
+ * (preserving outlier resistance for n = 3 when 1 of 4 polar rows is glare-masked).
  */
 function tukeyBiweight1Pass(
   samples: Float32Array,
   offset: number,
   n: number,
   sortBuf: Float32Array,
-  devBuf: Float32Array
-): { est: number; sigma: number } {
-  if (n <= 0) return { est: 0, sigma: 0 };
-  if (n === 1) return { est: samples[offset], sigma: 0 };
+  devBuf: Float32Array,
+  outPair: Float32Array
+): void {
+  if (n <= 0) {
+    outPair[0] = 0;
+    outPair[1] = 0;
+    return;
+  }
+  if (n === 1) {
+    outPair[0] = samples[offset];
+    outPair[1] = 0;
+    return;
+  }
 
   for (let i = 0; i < n; i++) {
     sortBuf[i] = samples[offset + i];
@@ -100,9 +114,9 @@ function tukeyBiweight1Pass(
   insertionSortInPlace(sortBuf, n);
   const med = medianSorted(sortBuf, n);
   if (n < 4) {
-    let sum = 0;
-    for (let i = 0; i < n; i++) sum += sortBuf[i];
-    return { est: sum / n, sigma: 0 };
+    outPair[0] = med;
+    outPair[1] = 0;
+    return;
   }
 
   for (let i = 0; i < n; i++) {
@@ -112,7 +126,9 @@ function tukeyBiweight1Pass(
   const mad = medianSorted(devBuf, n);
   const sigma = 1.4826 * mad;
   if (sigma < 1e-5) {
-    return { est: med, sigma: 0 };
+    outPair[0] = med;
+    outPair[1] = 0;
+    return;
   }
 
   // 1-step Tukey biweight (c = 4.685)
@@ -129,7 +145,8 @@ function tukeyBiweight1Pass(
       den += w;
     }
   }
-  return { est: den > 1e-9 ? num / den : med, sigma };
+  outPair[0] = den > 1e-9 ? num / den : med;
+  outPair[1] = sigma;
 }
 
 function buildPilotTemplate(): Float32Array {
@@ -215,19 +232,29 @@ export function fitOrbEllipse(rgba: Uint8ClampedArray, size = ROI_SIZE): OrbElli
   const margin = 2;
   const step = Math.max(2, Math.floor(size / 32));
   for (let i = margin; i < size - margin && bgN + 4 <= BG_SCRATCH_CAP; i += step) {
-    const coords = [
-      (margin * size + i) * 4,
-      ((size - 1 - margin) * size + i) * 4,
-      (i * size + margin) * 4,
-      (i * size + (size - 1 - margin)) * 4,
-    ];
-    for (let k = 0; k < 4; k++) {
-      const idx = coords[k];
-      bgRScratch[bgN] = rgba[idx];
-      bgGScratch[bgN] = rgba[idx + 1];
-      bgBScratch[bgN] = rgba[idx + 2];
-      bgN++;
-    }
+    const idx0 = (margin * size + i) * 4;
+    bgRScratch[bgN] = rgba[idx0];
+    bgGScratch[bgN] = rgba[idx0 + 1];
+    bgBScratch[bgN] = rgba[idx0 + 2];
+    bgN++;
+
+    const idx1 = ((size - 1 - margin) * size + i) * 4;
+    bgRScratch[bgN] = rgba[idx1];
+    bgGScratch[bgN] = rgba[idx1 + 1];
+    bgBScratch[bgN] = rgba[idx1 + 2];
+    bgN++;
+
+    const idx2 = (i * size + margin) * 4;
+    bgRScratch[bgN] = rgba[idx2];
+    bgGScratch[bgN] = rgba[idx2 + 1];
+    bgBScratch[bgN] = rgba[idx2 + 2];
+    bgN++;
+
+    const idx3 = (i * size + (size - 1 - margin)) * 4;
+    bgRScratch[bgN] = rgba[idx3];
+    bgGScratch[bgN] = rgba[idx3 + 1];
+    bgBScratch[bgN] = rgba[idx3 + 2];
+    bgN++;
   }
   insertionSortInPlace(bgRScratch, bgN);
   insertionSortInPlace(bgGScratch, bgN);
@@ -352,7 +379,7 @@ export function fitOrbEllipse(rgba: Uint8ClampedArray, size = ROI_SIZE): OrbElli
     }
   }
 
-  // 2-step IRLS algebraic circle-center + centered-ellipse rim fit (immune to 1-quadrant glare holes)
+  // 4-step IRLS algebraic center + centered-ellipse rim fit (immune to glare holes & tilt eccentricity)
   let validRimCount = 0;
   for (let k = 0; k < RIM_RAYS; k++) {
     if (rimValid[k]) {
@@ -423,12 +450,82 @@ export function fitOrbEllipse(rgba: Uint8ClampedArray, size = ROI_SIZE): OrbElli
       fitR = Math.sqrt(rSq);
       circleOk = true;
 
+      // Fit centered ellipse Q on current weighted inliers so perspective tilt eccentricity
+      // does not inflate MAD and mask inward glare outliers.
+      let qm00 = 0, qm01 = 0, qm02 = 0, qm11 = 0, qm12 = 0, qm22 = 0;
+      let qr0 = 0, qr1 = 0, qr2 = 0;
+      let qW = 0;
+      for (let k = 0; k < RIM_RAYS; k++) {
+        const w = midXScratch[k];
+        if (w <= 0.15) continue;
+        const dx = (rimX[k] - fitCx) / fitR;
+        const dy = (rimY[k] - fitCy) / fitR;
+        const f0 = dx * dx;
+        const f1 = 2 * dx * dy;
+        const f2 = dy * dy;
+        qm00 += w * f0 * f0;
+        qm01 += w * f0 * f1;
+        qm02 += w * f0 * f2;
+        qm11 += w * f1 * f1;
+        qm12 += w * f1 * f2;
+        qm22 += w * f2 * f2;
+        qr0 += w * f0;
+        qr1 += w * f1;
+        qr2 += w * f2;
+        qW += w;
+      }
+
+      let useEllRes = false;
+      let eq11 = 1, eq12 = 0, eq22 = 1;
+      if (qW >= 8) {
+        const qDet =
+          qm00 * (qm11 * qm22 - qm12 * qm12) -
+          qm01 * (qm01 * qm22 - qm12 * qm02) +
+          qm02 * (qm01 * qm12 - qm11 * qm02);
+        if (Math.abs(qDet) > 1e-8) {
+          const invQd = 1 / qDet;
+          const c11 =
+            (qr0 * (qm11 * qm22 - qm12 * qm12) -
+              qm01 * (qr1 * qm22 - qm12 * qr2) +
+              qm02 * (qr1 * qm12 - qm11 * qr2)) *
+            invQd;
+          const c12 =
+            (qm00 * (qr1 * qm22 - qm12 * qr2) -
+              qr0 * (qm01 * qm22 - qm12 * qm02) +
+              qm02 * (qm01 * qr2 - qr1 * qm02)) *
+            invQd;
+          const c22 =
+            (qm00 * (qm11 * qr2 - qr1 * qm12) -
+              qm01 * (qm01 * qr2 - qr1 * qm02) +
+              qr0 * (qm01 * qm12 - qm11 * qm02)) *
+            invQd;
+          const tr = c11 + c22;
+          const df = c11 - c22;
+          const ds = Math.sqrt(df * df + 4 * c12 * c12);
+          const eMin = 0.5 * (tr - ds);
+          const eMax = 0.5 * (tr + ds);
+          if (eMin > 0.25 && eMax < 4.0) {
+            eq11 = c11;
+            eq12 = c12;
+            eq22 = c22;
+            useEllRes = true;
+          }
+        }
+      }
+
       // Update IRLS weights: glare holes pull rim points inward (negative residual)
       let resN = 0;
       for (let k = 0; k < RIM_RAYS; k++) {
         if (!rimValid[k]) continue;
-        const rk = Math.hypot(rimX[k] - fitCx, rimY[k] - fitCy);
-        midYScratch[k] = rk - fitR;
+        if (useEllRes) {
+          const dx = (rimX[k] - fitCx) / fitR;
+          const dy = (rimY[k] - fitCy) / fitR;
+          const quad = Math.max(0, eq11 * dx * dx + 2 * eq12 * dx * dy + eq22 * dy * dy);
+          midYScratch[k] = (Math.sqrt(quad) - 1.0) * fitR;
+        } else {
+          const rk = Math.hypot(rimX[k] - fitCx, rimY[k] - fitCy);
+          midYScratch[k] = rk - fitR;
+        }
         radRatioScratch[resN++] = Math.abs(midYScratch[k]);
       }
       insertionSortInPlace(radRatioScratch, resN);
@@ -559,6 +656,8 @@ export class ParticleCloudDecoder {
   private readonly binTotalCounts = new Int32Array(3 * PILOT_BINS);
   private readonly sortScratch = new Float32Array(MAX_SAMPLES_PER_BIN);
   private readonly devScratch = new Float32Array(MAX_SAMPLES_PER_BIN);
+  private readonly tukeyOut = new Float32Array(2);
+  private lastProcessedTimeMs = -Infinity;
 
   // Preallocated temporal accumulation scratch
   private readonly q0Pilot = new Float32Array(PILOT_BINS);
@@ -664,6 +763,7 @@ export class ParticleCloudDecoder {
     this.softSlotHead = 0;
     this.lockedThetaRad = 0;
     this.pilotLocked = false;
+    this.lastProcessedTimeMs = -Infinity;
   }
 
   private allocFrameSlot(timeMs: number): BufferedFrame {
@@ -704,7 +804,7 @@ export class ParticleCloudDecoder {
     const y0 = Math.max(0, Math.floor(e.cy - rad));
     const y1 = Math.min(size - 1, Math.ceil(e.cy + rad));
 
-    const r0Min = Math.max(0.06, RING_SPECS[0].rMin + 0.03);
+    const r0Min = Math.max(0.08, RING_SPECS[0].rMin + 0.03);
     const r0Max = RING_SPECS[0].rMax - 0.03;
     const r1Min = RING_SPECS[1].rMin + 0.03;
     const r1Max = RING_SPECS[1].rMax - 0.03;
@@ -778,13 +878,16 @@ export class ParticleCloudDecoder {
           sigOut[bin] = 0;
           wOut[bin] = 0;
         } else {
-          const { est, sigma } = tukeyBiweight1Pass(
+          tukeyBiweight1Pass(
             this.binSamples,
             flatBin * MAX_SAMPLES_PER_BIN,
             validN,
             this.sortScratch,
-            this.devScratch
+            this.devScratch,
+            this.tukeyOut
           );
+          const est = this.tukeyOut[0];
+          const sigma = this.tukeyOut[1];
           sigOut[bin] = est;
           // Reliability weight: scales with valid pixel fraction and inverse robust variance
           wOut[bin] = validRatio / (1 + sigma * sigma * 400);
@@ -811,7 +914,7 @@ export class ParticleCloudDecoder {
           if (polarRgba[idx + 3] < 128) continue;
           const u16 = polarRgba[idx] * 256 + polarRgba[idx + 1];
           const sig = (u16 / 65535) * 2 - 1;
-          this.sortScratch[validN++] = sig;
+          this.binSamples[validN++] = sig;
         }
 
         const validRatio = validN / rowsPerRing;
@@ -819,15 +922,16 @@ export class ParticleCloudDecoder {
           sigOut[bin] = 0;
           wOut[bin] = 0;
         } else {
-          // Copy into binSamples[0..validN-1] for unified Tukey call
-          for (let i = 0; i < validN; i++) this.binSamples[i] = this.sortScratch[i];
-          const { est, sigma } = tukeyBiweight1Pass(
+          tukeyBiweight1Pass(
             this.binSamples,
             0,
             validN,
             this.sortScratch,
-            this.devScratch
+            this.devScratch,
+            this.tukeyOut
           );
+          const est = this.tukeyOut[0];
+          const sigma = this.tukeyOut[1];
           sigOut[bin] = est;
           wOut[bin] = validRatio / (1 + sigma * sigma * 400);
         }
@@ -846,7 +950,7 @@ export class ParticleCloudDecoder {
       const bins = this.dataRingDiffs[rIdx];
       const bWeights = this.dataRingWeights[rIdx];
       for (let bin = 0; bin < PILOT_BINS; bin++) {
-        const theta = (bin / PILOT_BINS) * 2 * Math.PI;
+        const theta = ((bin + 0.5) / PILOT_BINS) * 2 * Math.PI;
         const u = rMid * Math.cos(theta);
         const v = rMid * Math.sin(theta);
         const zIdx = sampleZoneIndex(u, v, theta0Rad, 0.14);
@@ -892,6 +996,19 @@ export class ParticleCloudDecoder {
       };
     }
 
+    if (timeMs <= this.lastProcessedTimeMs) {
+      return {
+        ellipse,
+        rotationDeg: (wrapAngle(this.lockedThetaRad) * 180) / Math.PI,
+        pilotSnr: 0,
+        pilotLocked: this.pilotLocked,
+        slotFired: false,
+        assembler: this.assembler.getStatus(),
+        zoneDiffs: this.emptyDiff,
+        pilotRingDiff: this.emptyPilot,
+      };
+    }
+
     const frame = this.allocFrameSlot(timeMs);
     this.sampleUnwarpedRingsRobust(rgba, size, ellipse, frame);
     return this.processBufferedFrame(ellipse, timeMs);
@@ -918,12 +1035,26 @@ export class ParticleCloudDecoder {
       };
     }
 
+    if (timeMs <= this.lastProcessedTimeMs) {
+      return {
+        ellipse,
+        rotationDeg: (wrapAngle(this.lockedThetaRad) * 180) / Math.PI,
+        pilotSnr: 0,
+        pilotLocked: this.pilotLocked,
+        slotFired: false,
+        assembler: this.assembler.getStatus(),
+        zoneDiffs: this.emptyDiff,
+        pilotRingDiff: this.emptyPilot,
+      };
+    }
+
     const frame = this.allocFrameSlot(timeMs);
     this.unpackPolarFrameRobust(polarRgba, frame);
     return this.processBufferedFrame(ellipse, timeMs);
   }
 
   private async processBufferedFrame(ellipse: OrbEllipse, timeMs: number): Promise<FrameTelemetry> {
+    this.lastProcessedTimeMs = timeMs;
     const keepWindowMs = this.slotDurationMs * 2.25;
     while (this.frameCount > 0 && timeMs - this.framePool[this.frameHead].timeMs > keepWindowMs) {
       this.frameHead = (this.frameHead + 1) % MAX_FRAME_BUFFER;
@@ -1027,6 +1158,7 @@ export class ParticleCloudDecoder {
     }
 
     if (q0c === 0 || q1c === 0 || q2c === 0 || q3c === 0) {
+      this.prevPllReIm = 0;
       return {
         ellipse,
         rotationDeg: (wrapAngle(this.lockedThetaRad) * 180) / Math.PI,
@@ -1061,14 +1193,15 @@ export class ParticleCloudDecoder {
     // Glare-masked normalized 1D circular cross-correlation over 72 shifts
     // Prevents occluded/glared pilot lobes from biasing rotation lock away from the true angle
     let sumSq = 0;
-    const useMaskedNorm = validPilotBinCount < PILOT_BINS && validPilotBinCount >= 36;
+    const isFullPilot = validPilotBinCount === PILOT_BINS;
+    const hasEnoughPilot = validPilotBinCount >= 24;
     for (let shift = 0; shift < PILOT_BINS; shift++) {
       let dot = 0;
-      if (!useMaskedNorm) {
+      if (isFullPilot) {
         for (let i = 0; i < PILOT_BINS; i++) {
           dot += this.pilotDiff[(i + shift) % PILOT_BINS] * PILOT_TEMPLATE[i];
         }
-      } else {
+      } else if (hasEnoughPilot) {
         let sumT = 0;
         let sumW = 0;
         for (let i = 0; i < PILOT_BINS; i++) {
@@ -1091,7 +1224,8 @@ export class ParticleCloudDecoder {
           }
         }
         if (normT2 > 0.25) {
-          dot /= Math.sqrt(normT2);
+          // Unbiased amplitude gain matching full-pilot unit-norm projection (no step jump)
+          dot /= normT2;
         } else {
           dot = 0;
         }
@@ -1212,8 +1346,9 @@ export class ParticleCloudDecoder {
 
       if (!st.complete && this.softSlotCount >= 16) {
         const n = this.softSlotCount;
-        const periods = st.totalBlocks > 0 ? [st.totalBlocks * 8] : [8, 16, 24];
-        for (const period of periods) {
+        const periodCount = st.totalBlocks > 0 ? 1 : UNLOCKED_CAROUSEL_PERIODS.length;
+        for (let p = 0; p < periodCount; p++) {
+          const period = st.totalBlocks > 0 ? st.totalBlocks * 8 : UNLOCKED_CAROUSEL_PERIODS[p];
           if (period >= 8 && n >= period + 8) {
             this.avgSoft192.fill(0);
             for (let s = 0; s < 8; s++) {

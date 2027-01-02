@@ -10,7 +10,7 @@ import { OrbEllipse } from './cvPipeline.ts';
  * (with automatic direct texture-FBO readPixels fallback).
  *
  * Encoding in each (theta, r) texel of the 72×12 RGBA8 output:
- * - R, G: 16-bit fixed-point opponent-chroma `c = (R - G) / max(0.08, R + G + B)` in [-1, +1]
+ * - R, G: 16-bit fixed-point opponent-chroma `c = (R - G) / max(0.188, R + G + B)` in [-1, +1]
  *         packed as `u16 = round((c * 0.5 + 0.5) * 65535)`, R = high byte, G = low byte.
  * - B:    Local perceptual luminance Y in [0, 255].
  * - A:    Pixel validity mask: 255 = valid particle pixel, 0 = specular glare / clipped / dark.
@@ -46,8 +46,7 @@ uniform vec4 uCropUv;
 // Ellipse in normalized ROI coordinates [0, 1]: (cx, cy, a, b)
 uniform vec4 uEllipseNorm;
 uniform float uPhi;
-// Background luminance (0..1) and dark-mode flag (0 or 1) for soft-glare rejection
-uniform float uBgLum;
+// Dark-mode flag (0 or 1) for crushed-shadow rejection
 uniform float uIsDarkBg;
 out vec4 fragColor;
 
@@ -172,7 +171,6 @@ export class GpuPolarUnwarper {
     uCropUv: WebGLUniformLocation | null;
     uEllipseNorm: WebGLUniformLocation | null;
     uPhi: WebGLUniformLocation | null;
-    uBgLum: WebGLUniformLocation | null;
     uIsDarkBg: WebGLUniformLocation | null;
   };
 
@@ -201,8 +199,12 @@ export class GpuPolarUnwarper {
       this.contextLost = true;
     };
     this.onContextRestoredBound = () => {
-      this.contextLost = false;
-      this.initGpu();
+      try {
+        this.initGpu();
+        this.contextLost = false;
+      } catch {
+        this.contextLost = true;
+      }
     };
     this.canvas.addEventListener('webglcontextlost', this.onContextLostBound, false);
     this.canvas.addEventListener('webglcontextrestored', this.onContextRestoredBound, false);
@@ -218,7 +220,6 @@ export class GpuPolarUnwarper {
       uCropUv: gl.getUniformLocation(this.program, 'uCropUv'),
       uEllipseNorm: gl.getUniformLocation(this.program, 'uEllipseNorm'),
       uPhi: gl.getUniformLocation(this.program, 'uPhi'),
-      uBgLum: gl.getUniformLocation(this.program, 'uBgLum'),
       uIsDarkBg: gl.getUniformLocation(this.program, 'uIsDarkBg'),
     };
 
@@ -302,12 +303,17 @@ export class GpuPolarUnwarper {
     if (this.contextLost || video.videoWidth === 0 || video.videoHeight === 0) return null;
     const gl = this.gl;
 
-    // 1. Check if the OTHER PBO slot has finished GPU pack (non-blocking fence poll)
+    // 1. Check if the OTHER PBO slot has finished GPU pack (non-blocking fence poll).
+    // Preserve strict FIFO ordering: if an older readback is still UNSIGNALED, return null
+    // without overwriting or flipping PBO slots.
     let readyResult: PolarReadbackResult | null = null;
     const readIdx = 1 - this.writeIdx;
-    if (this.usePbo && this.pbos && this.fences[readIdx] && this.pboMeta[readIdx]) {
-      const status = gl.getSyncParameter(this.fences[readIdx]!, gl.SYNC_STATUS);
-      if (status === gl.SIGNALED) {
+    if (this.usePbo && this.pbos) {
+      if (this.fences[readIdx] && this.pboMeta[readIdx]) {
+        const status = gl.getSyncParameter(this.fences[readIdx]!, gl.SYNC_STATUS);
+        if (status !== gl.SIGNALED) {
+          return null;
+        }
         const out = new Uint8ClampedArray(POLAR_BYTE_LENGTH);
         gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this.pbos[readIdx]);
         gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, out);
@@ -321,6 +327,10 @@ export class GpuPolarUnwarper {
           timeMs: meta.timeMs,
           ellipse: meta.ellipse,
         };
+      }
+      // Guard against writing into a slot that still holds an unread fence
+      if (this.fences[this.writeIdx] !== null) {
+        return readyResult;
       }
     }
 
@@ -358,17 +368,12 @@ export class GpuPolarUnwarper {
       ellipse.b * invRoi
     );
     gl.uniform1f(this.uniforms.uPhi, ellipse.phi);
-    gl.uniform1f(this.uniforms.uBgLum, bgLum);
     gl.uniform1f(this.uniforms.uIsDarkBg, isDarkBg);
 
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
     // 4. Issue readback (async PBO + fenceSync, or direct texture-FBO readPixels fallback)
     if (this.usePbo && this.pbos) {
-      if (this.fences[this.writeIdx]) {
-        gl.deleteSync(this.fences[this.writeIdx]!);
-        this.fences[this.writeIdx] = null;
-      }
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this.pbos[this.writeIdx]);
       gl.readPixels(0, 0, POLAR_WIDTH, POLAR_HEIGHT, gl.RGBA, gl.UNSIGNED_BYTE, 0);
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);

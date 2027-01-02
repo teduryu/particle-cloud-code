@@ -234,6 +234,8 @@ let gpuUnwarper: GpuPolarUnwarper | null = null;
 let lastValidEllipse: OrbEllipse | null = null;
 let polarFrameCounter = 0;
 let lastPresentedFrames = -1;
+let scanRvfcId: number | null = null;
+let scanRafId: number | null = null;
 let scanBusy = false;
 let scanActive = false;
 let scanCompleted = false;
@@ -325,11 +327,35 @@ interface VideoFrameMeta {
   presentedFrames?: number;
 }
 
+function scheduleNextVideoFrame() {
+  if (!scanActive) return;
+  if ('requestVideoFrameCallback' in HTMLVideoElement.prototype) {
+    scanRvfcId = (
+      scanVideo as HTMLVideoElement & {
+        requestVideoFrameCallback: (cb: (now: number, meta: VideoFrameMeta) => void) => number;
+      }
+    ).requestVideoFrameCallback((now, frameMeta) => {
+      scanRvfcId = null;
+      captureAndDispatchFrame(now, frameMeta);
+    });
+  } else {
+    scanRafId = requestAnimationFrame((now) => {
+      scanRafId = null;
+      captureAndDispatchFrame(now);
+    });
+  }
+}
+
 function captureAndDispatchFrame(nowMs: number, meta?: VideoFrameMeta) {
   if (!scanActive || !scanWorker) return;
 
-  // Prefer hardware captureTime / presentationTime from rVFC (never VOD mediaTime)
-  const frameTimeMs = meta?.captureTime ?? meta?.presentationTime ?? nowMs;
+  // Prefer positive hardware captureTime / presentationTime from rVFC (never VOD mediaTime or 0)
+  const frameTimeMs =
+    meta?.captureTime && meta.captureTime > 0
+      ? meta.captureTime
+      : meta?.presentationTime && meta.presentationTime > 0
+        ? meta.presentationTime
+        : nowMs;
   if (meta?.presentedFrames !== undefined) {
     if (lastPresentedFrames >= 0 && meta.presentedFrames - lastPresentedFrames > 2) {
       // Explicit dropped-frame burst detected; force a fresh ellipse sync next frame
@@ -359,6 +385,10 @@ function captureAndDispatchFrame(nowMs: number, meta?: VideoFrameMeta) {
         );
       }
     } else {
+      // Discard any 1-frame-delayed PBO slot before dispatching a 0-latency ROI frame
+      // to guarantee strictly monotonic timestamps into the decoder worker.
+      gpuUnwarper?.resetPbo();
+
       const vw = scanVideo.videoWidth;
       const vh = scanVideo.videoHeight;
       const side = Math.min(vw, vh);
@@ -375,15 +405,7 @@ function captureAndDispatchFrame(nowMs: number, meta?: VideoFrameMeta) {
     }
   }
 
-  if ('requestVideoFrameCallback' in HTMLVideoElement.prototype) {
-    (
-      scanVideo as HTMLVideoElement & {
-        requestVideoFrameCallback: (cb: (now: number, meta: VideoFrameMeta) => void) => number;
-      }
-    ).requestVideoFrameCallback((now, frameMeta) => captureAndDispatchFrame(now, frameMeta));
-  } else {
-    requestAnimationFrame((now) => captureAndDispatchFrame(now));
-  }
+  scheduleNextVideoFrame();
 }
 
 btnStartScan.addEventListener('click', async () => {
@@ -414,6 +436,7 @@ btnStartScan.addEventListener('click', async () => {
           lastValidEllipse = ev.data.telemetry.ellipse;
         } else {
           lastValidEllipse = null;
+          gpuUnwarper?.resetPbo();
         }
         updateScanUi(ev.data.telemetry);
       }
@@ -436,8 +459,11 @@ btnStartScan.addEventListener('click', async () => {
     btnStartScan.disabled = true;
     btnStopScan.disabled = false;
     scanStatusBadge.textContent = 'スキャン中';
-    captureAndDispatchFrame(performance.now());
+    scheduleNextVideoFrame();
   } catch (err) {
+    scanStream?.getTracks().forEach((t) => t.stop());
+    scanStream = null;
+    scanVideo.srcObject = null;
     scanHint.textContent = `カメラ起動エラー（HTTPS環境が必要です）: ${String(err)}`;
   }
 });
@@ -446,6 +472,16 @@ function stopCamera() {
   scanActive = false;
   scanBusy = false;
   scanCompleted = false;
+  if (scanRvfcId !== null && 'cancelVideoFrameCallback' in HTMLVideoElement.prototype) {
+    (
+      scanVideo as HTMLVideoElement & { cancelVideoFrameCallback: (id: number) => void }
+    ).cancelVideoFrameCallback(scanRvfcId);
+    scanRvfcId = null;
+  }
+  if (scanRafId !== null) {
+    cancelAnimationFrame(scanRafId);
+    scanRafId = null;
+  }
   scanStream?.getTracks().forEach((t) => t.stop());
   scanStream = null;
   scanVideo.srcObject = null;
@@ -464,12 +500,16 @@ function stopCamera() {
 }
 
 btnStopScan.addEventListener('click', stopCamera);
+window.addEventListener('pagehide', () => {
+  if (scanActive) stopCamera();
+});
 
 btnResetScan.addEventListener('click', () => {
   scanCompleted = false;
   lastDecodedText = '';
   lastValidEllipse = null;
   polarFrameCounter = 0;
+  lastPresentedFrames = -1;
   gpuUnwarper?.resetPbo();
   scanWorker?.postMessage({ type: 'reset' });
   viewfinderWrap.classList.remove('locking', 'done');
