@@ -46,6 +46,8 @@ uniform vec4 uCropUv;
 // Ellipse in normalized ROI coordinates [0, 1]: (cx, cy, a, b)
 uniform vec4 uEllipseNorm;
 uniform float uPhi;
+// Signed projective boost k along ellipse minor axis (0 = affine)
+uniform float uProjK;
 // Dark-mode flag (0 or 1) for crushed-shadow rejection
 uniform float uIsDarkBg;
 out vec4 fragColor;
@@ -68,16 +70,21 @@ void main() {
   float u = r * cos(theta);
   float v = r * sin(theta);
 
-  // Forward affine warp: M = R(phi) * diag(a, b) * R(-phi)
+  // Forward projective homography: R(phi) * diag(a, b) * Proj(uProjK) * R(-phi)
   float c = cos(uPhi);
   float s = sin(uPhi);
-  float a = uEllipseNorm.z;
-  float b = uEllipseNorm.w;
-  float m00 = c * c * a + s * s * b;
-  float m01 = c * s * (a - b);
-  float m11 = s * s * a + c * c * b;
+  float uD = c * u + s * v;
+  float vD = -s * u + c * v;
 
-  vec2 roiUv = uEllipseNorm.xy + vec2(m00 * u + m01 * v, m01 * u + m11 * v);
+  float k = clamp(uProjK, -0.5, 0.5);
+  float s1k2 = sqrt(max(1e-6, 1.0 - k * k));
+  float invDen = 1.0 / max(0.2, 1.0 - k * vD);
+  float xe = s1k2 * uD * invDen;
+  float ye = (vD - k) * invDen;
+
+  float lx = uEllipseNorm.z * xe;
+  float ly = uEllipseNorm.w * ye;
+  vec2 roiUv = uEllipseNorm.xy + vec2(c * lx - s * ly, s * lx + c * ly);
   if (roiUv.x < 0.0 || roiUv.x > 1.0 || roiUv.y < 0.0 || roiUv.y > 1.0) {
     fragColor = vec4(0.5, 0.0, 0.0, 0.0);
     return;
@@ -171,6 +178,7 @@ export class GpuPolarUnwarper {
     uCropUv: WebGLUniformLocation | null;
     uEllipseNorm: WebGLUniformLocation | null;
     uPhi: WebGLUniformLocation | null;
+    uProjK: WebGLUniformLocation | null;
     uIsDarkBg: WebGLUniformLocation | null;
   };
 
@@ -220,6 +228,7 @@ export class GpuPolarUnwarper {
       uCropUv: gl.getUniformLocation(this.program, 'uCropUv'),
       uEllipseNorm: gl.getUniformLocation(this.program, 'uEllipseNorm'),
       uPhi: gl.getUniformLocation(this.program, 'uPhi'),
+      uProjK: gl.getUniformLocation(this.program, 'uProjK'),
       uIsDarkBg: gl.getUniformLocation(this.program, 'uIsDarkBg'),
     };
 
@@ -368,6 +377,7 @@ export class GpuPolarUnwarper {
       ellipse.b * invRoi
     );
     gl.uniform1f(this.uniforms.uPhi, ellipse.phi);
+    gl.uniform1f(this.uniforms.uProjK, ellipse.projK ?? 0);
     gl.uniform1f(this.uniforms.uIsDarkBg, isDarkBg);
 
     gl.drawArrays(gl.TRIANGLES, 0, 3);

@@ -10,7 +10,22 @@ import {
   TOTAL_ZONES,
   wrapAngle,
 } from '../core/zones.ts';
+import {
+  fitEllipseHalirFlusserIrls,
+  HF_OUT_A,
+  HF_OUT_B,
+  HF_OUT_CX,
+  HF_OUT_CY,
+  HF_OUT_LEN,
+  HF_OUT_PHI,
+  projectiveTrueCenter,
+} from './geometry.ts';
 import { POLAR_HEIGHT, POLAR_WIDTH } from './glUnwarp.ts';
+import {
+  GeometryKalmanTracker,
+  PhaseWrappedPll,
+  RollingShutterCompensator,
+} from './tracker.ts';
 
 export const ROI_SIZE = 128;
 export const PILOT_BINS = 72; // 5° angular resolution
@@ -32,6 +47,11 @@ export interface OrbEllipse {
   inkStrength: number;
   /** Estimated background luminance (0..255) for downstream soft-glare rejection. */
   bgLum?: number;
+  /** Signed projective boost k along minor axis (0 = affine). */
+  projK?: number;
+  /** Projectively corrected canonical orb origin (u=0, v=0) in ROI pixels. */
+  trueCx?: number;
+  trueCy?: number;
 }
 
 export interface FrameTelemetry {
@@ -61,9 +81,9 @@ const bgBScratch = new Float32Array(BG_SCRATCH_CAP);
 const rimX = new Float32Array(RIM_RAYS);
 const rimY = new Float32Array(RIM_RAYS);
 const rimValid = new Uint8Array(RIM_RAYS);
-const midXScratch = new Float32Array(RIM_RAYS);
-const midYScratch = new Float32Array(RIM_RAYS);
-const radRatioScratch = new Float32Array(RIM_RAYS);
+const hfOutScratch = new Float64Array(HF_OUT_LEN);
+const PROJ_GRID_DELTAS = [-0.30, -0.25, -0.20, -0.15, -0.10, -0.05, 0.0, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30] as const;
+const PROJ_REFINE_DELTAS = [-0.03, 0.0, 0.03] as const;
 
 function insertionSortInPlace(arr: Float32Array, n: number): void {
   for (let i = 1; i < n; i++) {
@@ -379,239 +399,14 @@ export function fitOrbEllipse(rgba: Uint8ClampedArray, size = ROI_SIZE): OrbElli
     }
   }
 
-  // 4-step IRLS algebraic center + centered-ellipse rim fit (immune to glare holes & tilt eccentricity)
-  let validRimCount = 0;
-  for (let k = 0; k < RIM_RAYS; k++) {
-    if (rimValid[k]) {
-      midXScratch[k] = 1.0; // reuse as IRLS weight
-      validRimCount++;
-    } else {
-      midXScratch[k] = 0.0;
-    }
-  }
-
-  if (validRimCount >= 14) {
-    let fitCx = cx;
-    let fitCy = cy;
-    let fitR = 0.5 * (a + b);
-    let circleOk = false;
-
-    for (let iter = 0; iter < 4; iter++) {
-      // Solve 3x3 normal equations for 2*x*cx + 2*y*cy + c = x^2 + y^2 (shifted by coarse cx,cy for numerical stability)
-      let sXX = 0, sXY = 0, sX = 0, sYY = 0, sY = 0, sW = 0;
-      let b0 = 0, b1 = 0, b2 = 0;
-      for (let k = 0; k < RIM_RAYS; k++) {
-        const w = midXScratch[k];
-        if (w <= 0) continue;
-        const x = rimX[k] - cx;
-        const y = rimY[k] - cy;
-        const r2 = x * x + y * y;
-        const x2 = 2 * x;
-        const y2 = 2 * y;
-        sXX += w * x2 * x2;
-        sXY += w * x2 * y2;
-        sX += w * x2;
-        sYY += w * y2 * y2;
-        sY += w * y2;
-        sW += w;
-        b0 += w * x2 * r2;
-        b1 += w * y2 * r2;
-        b2 += w * r2;
-      }
-      if (sW < 8) break;
-
-      const det =
-        sXX * (sYY * sW - sY * sY) -
-        sXY * (sXY * sW - sY * sX) +
-        sX * (sXY * sY - sYY * sX);
-      if (Math.abs(det) < 1e-6) break;
-
-      const invDet = 1 / det;
-      const solCx =
-        (b0 * (sYY * sW - sY * sY) -
-          sXY * (b1 * sW - sY * b2) +
-          sX * (b1 * sY - sYY * b2)) *
-        invDet;
-      const solCy =
-        (sXX * (b1 * sW - sY * b2) -
-          b0 * (sXY * sW - sY * sX) +
-          sX * (sXY * b2 - b1 * sX)) *
-        invDet;
-      const solC =
-        (sXX * (sYY * b2 - b1 * sY) -
-          sXY * (sXY * b2 - b1 * sX) +
-          b0 * (sXY * sY - sYY * sX)) *
-        invDet;
-
-      const rSq = solC + solCx * solCx + solCy * solCy;
-      if (rSq < 64 || rSq > size * size * 0.36) break;
-      fitCx = cx + solCx;
-      fitCy = cy + solCy;
-      fitR = Math.sqrt(rSq);
-      circleOk = true;
-
-      // Fit centered ellipse Q on current weighted inliers so perspective tilt eccentricity
-      // does not inflate MAD and mask inward glare outliers.
-      let qm00 = 0, qm01 = 0, qm02 = 0, qm11 = 0, qm12 = 0, qm22 = 0;
-      let qr0 = 0, qr1 = 0, qr2 = 0;
-      let qW = 0;
-      for (let k = 0; k < RIM_RAYS; k++) {
-        const w = midXScratch[k];
-        if (w <= 0.15) continue;
-        const dx = (rimX[k] - fitCx) / fitR;
-        const dy = (rimY[k] - fitCy) / fitR;
-        const f0 = dx * dx;
-        const f1 = 2 * dx * dy;
-        const f2 = dy * dy;
-        qm00 += w * f0 * f0;
-        qm01 += w * f0 * f1;
-        qm02 += w * f0 * f2;
-        qm11 += w * f1 * f1;
-        qm12 += w * f1 * f2;
-        qm22 += w * f2 * f2;
-        qr0 += w * f0;
-        qr1 += w * f1;
-        qr2 += w * f2;
-        qW += w;
-      }
-
-      let useEllRes = false;
-      let eq11 = 1, eq12 = 0, eq22 = 1;
-      if (qW >= 8) {
-        const qDet =
-          qm00 * (qm11 * qm22 - qm12 * qm12) -
-          qm01 * (qm01 * qm22 - qm12 * qm02) +
-          qm02 * (qm01 * qm12 - qm11 * qm02);
-        if (Math.abs(qDet) > 1e-8) {
-          const invQd = 1 / qDet;
-          const c11 =
-            (qr0 * (qm11 * qm22 - qm12 * qm12) -
-              qm01 * (qr1 * qm22 - qm12 * qr2) +
-              qm02 * (qr1 * qm12 - qm11 * qr2)) *
-            invQd;
-          const c12 =
-            (qm00 * (qr1 * qm22 - qm12 * qr2) -
-              qr0 * (qm01 * qm22 - qm12 * qm02) +
-              qm02 * (qm01 * qr2 - qr1 * qm02)) *
-            invQd;
-          const c22 =
-            (qm00 * (qm11 * qr2 - qr1 * qm12) -
-              qm01 * (qm01 * qr2 - qr1 * qm02) +
-              qr0 * (qm01 * qm12 - qm11 * qm02)) *
-            invQd;
-          const tr = c11 + c22;
-          const df = c11 - c22;
-          const ds = Math.sqrt(df * df + 4 * c12 * c12);
-          const eMin = 0.5 * (tr - ds);
-          const eMax = 0.5 * (tr + ds);
-          if (eMin > 0.25 && eMax < 4.0) {
-            eq11 = c11;
-            eq12 = c12;
-            eq22 = c22;
-            useEllRes = true;
-          }
-        }
-      }
-
-      // Update IRLS weights: glare holes pull rim points inward (negative residual)
-      let resN = 0;
-      for (let k = 0; k < RIM_RAYS; k++) {
-        if (!rimValid[k]) continue;
-        if (useEllRes) {
-          const dx = (rimX[k] - fitCx) / fitR;
-          const dy = (rimY[k] - fitCy) / fitR;
-          const quad = Math.max(0, eq11 * dx * dx + 2 * eq12 * dx * dy + eq22 * dy * dy);
-          midYScratch[k] = (Math.sqrt(quad) - 1.0) * fitR;
-        } else {
-          const rk = Math.hypot(rimX[k] - fitCx, rimY[k] - fitCy);
-          midYScratch[k] = rk - fitR;
-        }
-        radRatioScratch[resN++] = Math.abs(midYScratch[k]);
-      }
-      insertionSortInPlace(radRatioScratch, resN);
-      const mad = Math.max(1.2, 1.4826 * medianSorted(radRatioScratch, resN));
-      for (let k = 0; k < RIM_RAYS; k++) {
-        if (!rimValid[k]) continue;
-        const err = midYScratch[k];
-        // Stricter cutoff on inward glare-pulled points than outward rim points
-        const scaleCut = err < 0 ? 1.8 * mad : 3.5 * mad;
-        const u = err / scaleCut;
-        if (Math.abs(u) >= 1) {
-          midXScratch[k] = 0;
-        } else {
-          const t = 1 - u * u;
-          midXScratch[k] = t * t;
-        }
-      }
-    }
-
-    if (circleOk && fitCx > 8 && fitCx < size - 8 && fitCy > 8 && fitCy < size - 8) {
-      // Fit centered ellipse Q11*dx^2 + 2*Q12*dx*dy + Q22*dy^2 = 1 on the clean IRLS rim inliers
-      let m00 = 0, m01 = 0, m02 = 0, m11 = 0, m12 = 0, m22 = 0;
-      let rhs0 = 0, rhs1 = 0, rhs2 = 0;
-      let inlierW = 0;
-      for (let k = 0; k < RIM_RAYS; k++) {
-        const w = midXScratch[k];
-        if (w <= 0.15) continue;
-        const dx = (rimX[k] - fitCx) / fitR;
-        const dy = (rimY[k] - fitCy) / fitR;
-        const f0 = dx * dx;
-        const f1 = 2 * dx * dy;
-        const f2 = dy * dy;
-        m00 += w * f0 * f0;
-        m01 += w * f0 * f1;
-        m02 += w * f0 * f2;
-        m11 += w * f1 * f1;
-        m12 += w * f1 * f2;
-        m22 += w * f2 * f2;
-        rhs0 += w * f0;
-        rhs1 += w * f1;
-        rhs2 += w * f2;
-        inlierW += w;
-      }
-
-      if (inlierW >= 8) {
-        const detQ =
-          m00 * (m11 * m22 - m12 * m12) -
-          m01 * (m01 * m22 - m12 * m02) +
-          m02 * (m01 * m12 - m11 * m02);
-        if (Math.abs(detQ) > 1e-8) {
-          const invQ = 1 / detQ;
-          const q11 =
-            (rhs0 * (m11 * m22 - m12 * m12) -
-              m01 * (rhs1 * m22 - m12 * rhs2) +
-              m02 * (rhs1 * m12 - m11 * rhs2)) *
-            invQ;
-          const q12 =
-            (m00 * (rhs1 * m22 - m12 * rhs2) -
-              rhs0 * (m01 * m22 - m12 * m02) +
-              m02 * (m01 * rhs2 - rhs1 * m02)) *
-            invQ;
-          const q22 =
-            (m00 * (m11 * rhs2 - rhs1 * m12) -
-              m01 * (m01 * rhs2 - rhs1 * m02) +
-              rhs0 * (m01 * m12 - m11 * m02)) *
-            invQ;
-
-          const qTr = q11 + q22;
-          const qDf = q11 - q22;
-          const qDs = Math.sqrt(qDf * qDf + 4 * q12 * q12);
-          const eigMin = 0.5 * (qTr - qDs);
-          const eigMax = 0.5 * (qTr + qDs);
-          if (eigMin > 0.25 && eigMax < 4.0) {
-            const refA = Math.min(size * 0.49, fitR / Math.sqrt(eigMin));
-            const refB = Math.min(size * 0.49, fitR / Math.sqrt(eigMax));
-            // Major axis corresponds to eigMin (smallest eigenvalue of Q)
-            const refPhi = 0.5 * Math.atan2(2 * q12, q11 - q22) + Math.PI * 0.5;
-            cx = fitCx;
-            cy = fitCy;
-            a = refA;
-            b = refB;
-            phi = refPhi;
-          }
-        }
-      }
-    }
+  // Stage A: Halir & Flusser (1998) direct conic fit + 5-iteration Sampson-distance IRLS
+  // (immune to localized glare holes even under 35°+ perspective tilt)
+  if (fitEllipseHalirFlusserIrls(rimX, rimY, rimValid, RIM_RAYS, size, hfOutScratch)) {
+    cx = hfOutScratch[HF_OUT_CX];
+    cy = hfOutScratch[HF_OUT_CY];
+    a = Math.min(size * 0.49, hfOutScratch[HF_OUT_A]);
+    b = Math.min(size * 0.49, hfOutScratch[HF_OUT_B]);
+    phi = hfOutScratch[HF_OUT_PHI];
   }
 
   const aspectRatio = b / Math.max(1, a);
@@ -659,15 +454,73 @@ export class ParticleCloudDecoder {
   private readonly tukeyOut = new Float32Array(2);
   private lastProcessedTimeMs = -Infinity;
 
-  // Preallocated temporal accumulation scratch
-  private readonly q0Pilot = new Float32Array(PILOT_BINS);
-  private readonly q1Pilot = new Float32Array(PILOT_BINS);
-  private readonly q2Pilot = new Float32Array(PILOT_BINS);
-  private readonly q3Pilot = new Float32Array(PILOT_BINS);
-  private readonly q0PilotW = new Float32Array(PILOT_BINS);
-  private readonly q1PilotW = new Float32Array(PILOT_BINS);
-  private readonly q2PilotW = new Float32Array(PILOT_BINS);
-  private readonly q3PilotW = new Float32Array(PILOT_BINS);
+  // Phase 3 decoupled trackers & rolling-shutter compensator
+  private readonly geomTracker = new GeometryKalmanTracker();
+  private readonly pllTracker: PhaseWrappedPll;
+  private readonly rsComp = new RollingShutterCompensator();
+  private readonly pllStepOut = new Float32Array(2);
+  private readonly trueCtrOut = new Float64Array(2);
+  private readonly projGridEma = new Float32Array(PROJ_GRID_DELTAS.length);
+
+  // Preallocated 3-ring temporal accumulation scratch (enables Stage-B projective search across rings)
+  private readonly q0All: [Float32Array, Float32Array, Float32Array] = [
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+  ];
+  private readonly q1All: [Float32Array, Float32Array, Float32Array] = [
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+  ];
+  private readonly q2All: [Float32Array, Float32Array, Float32Array] = [
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+  ];
+  private readonly q3All: [Float32Array, Float32Array, Float32Array] = [
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+  ];
+  private readonly q0AllW: [Float32Array, Float32Array, Float32Array] = [
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+  ];
+  private readonly q1AllW: [Float32Array, Float32Array, Float32Array] = [
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+  ];
+  private readonly q2AllW: [Float32Array, Float32Array, Float32Array] = [
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+  ];
+  private readonly q3AllW: [Float32Array, Float32Array, Float32Array] = [
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+  ];
+  private readonly pilotDiffAll: [Float32Array, Float32Array, Float32Array] = [
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+  ];
+  private readonly pilotValidAll: [Float32Array, Float32Array, Float32Array] = [
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+  ];
+  private readonly binYFrac: [Float32Array, Float32Array, Float32Array] = [
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+  ];
+  private readonly candDots = new Float32Array(PILOT_BINS);
+  private readonly warpedPilotDiff = new Float32Array(PILOT_BINS);
+  private readonly warpedPilotW = new Float32Array(PILOT_BINS);
 
   private readonly firstSum: [Float32Array, Float32Array, Float32Array] = [
     new Float32Array(PILOT_BINS),
@@ -691,7 +544,6 @@ export class ParticleCloudDecoder {
   ];
 
   private readonly pilotDiff = new Float32Array(PILOT_BINS);
-  private readonly pilotValidW = new Float32Array(PILOT_BINS);
   private readonly rawDots = new Float32Array(PILOT_BINS);
   private readonly dataRingDiffs: [Float32Array, Float32Array, Float32Array] = [
     new Float32Array(PILOT_BINS),
@@ -716,8 +568,6 @@ export class ParticleCloudDecoder {
   private readonly pllDotBuf = new Float32Array(MAX_FRAME_BUFFER);
   private pllHead = 0;
   private pllCount = 0;
-  private prevPllReIm = 0;
-  private lastSlotFireMs = -1e9;
 
   private readonly softSlotPool: Float32Array[] = [];
   private softSlotCount = 0;
@@ -729,6 +579,7 @@ export class ParticleCloudDecoder {
 
   constructor(slotDurationMs = DEFAULT_SLOT_DURATION_MS) {
     this.slotDurationMs = slotDurationMs;
+    this.pllTracker = new PhaseWrappedPll(slotDurationMs);
     for (let i = 0; i < MAX_FRAME_BUFFER; i++) {
       this.framePool.push({
         timeMs: 0,
@@ -756,14 +607,16 @@ export class ParticleCloudDecoder {
     this.rotationPowerEma.fill(0);
     this.pllHead = 0;
     this.pllCount = 0;
-    this.prevPllReIm = 0;
     this.prevZoneDiffs.fill(0);
-    this.lastSlotFireMs = -1e9;
     this.softSlotCount = 0;
     this.softSlotHead = 0;
     this.lockedThetaRad = 0;
     this.pilotLocked = false;
     this.lastProcessedTimeMs = -Infinity;
+    this.geomTracker.reset();
+    this.pllTracker.reset();
+    this.rsComp.reset();
+    this.projGridEma.fill(0);
   }
 
   private allocFrameSlot(timeMs: number): BufferedFrame {
@@ -794,9 +647,9 @@ export class ParticleCloudDecoder {
     const s = Math.sin(e.phi);
     const invA = 1 / Math.max(1, e.a);
     const invB = 1 / Math.max(1, e.b);
-    const im00 = c * c * invA + s * s * invB;
-    const im01 = c * s * (invA - invB);
-    const im11 = s * s * invA + c * c * invB;
+    const projK = Math.max(-0.5, Math.min(0.5, e.projK ?? 0));
+    const hasProj = Math.abs(projK) > 1e-4;
+    const s1k2 = hasProj ? Math.sqrt(Math.max(1e-6, 1 - projK * projK)) : 1.0;
 
     const rad = Math.ceil(Math.max(e.a, e.b)) + 1;
     const x0 = Math.max(0, Math.floor(e.cx - rad));
@@ -820,8 +673,18 @@ export class ParticleCloudDecoder {
       const rowOff = py * size * 4;
       for (let px = x0; px <= x1; px++) {
         const dx = px - e.cx;
-        const u = im00 * dx + im01 * dy;
-        const v = im01 * dx + im11 * dy;
+        // Map into ellipse principal frame (xe, ye), apply inverse projective boost, rotate back to disk (u, v)
+        const xe = (c * dx + s * dy) * invA;
+        const ye = (-s * dx + c * dy) * invB;
+        let uD = xe;
+        let vD = ye;
+        if (hasProj) {
+          const invDen = 1 / Math.max(0.2, 1 + projK * ye);
+          uD = s1k2 * xe * invDen;
+          vD = (ye + projK) * invDen;
+        }
+        const u = c * uD - s * vD;
+        const v = s * uD + c * vD;
         const r2 = u * u + v * v;
         if (r2 < r0Min * r0Min || r2 > r2Max * r2Max) continue;
 
@@ -982,8 +845,9 @@ export class ParticleCloudDecoder {
     timeMs: number,
     size = ROI_SIZE
   ): Promise<FrameTelemetry> {
-    const ellipse = fitOrbEllipse(rgba, size);
-    if (!ellipse.valid) {
+    const rawEllipse = fitOrbEllipse(rgba, size);
+    if (!rawEllipse.valid) {
+      const ellipse = rawEllipse;
       return {
         ellipse,
         rotationDeg: (wrapAngle(this.lockedThetaRad) * 180) / Math.PI,
@@ -998,7 +862,7 @@ export class ParticleCloudDecoder {
 
     if (timeMs <= this.lastProcessedTimeMs) {
       return {
-        ellipse,
+        ellipse: rawEllipse,
         rotationDeg: (wrapAngle(this.lockedThetaRad) * 180) / Math.PI,
         pilotSnr: 0,
         pilotLocked: this.pilotLocked,
@@ -1009,6 +873,7 @@ export class ParticleCloudDecoder {
       };
     }
 
+    const ellipse = this.geomTracker.update(rawEllipse, timeMs);
     const frame = this.allocFrameSlot(timeMs);
     this.sampleUnwarpedRingsRobust(rgba, size, ellipse, frame);
     return this.processBufferedFrame(ellipse, timeMs);
@@ -1053,8 +918,130 @@ export class ParticleCloudDecoder {
     return this.processBufferedFrame(ellipse, timeMs);
   }
 
+  /**
+   * Evaluate glare-masked circular pilot cross-correlation for a candidate residual projective boost Δk.
+   * Writes 72 shift scores into `outDots` and returns peak quality = bestAbsDot * snr.
+   */
+  private evalPilotForDeltaK(
+    deltaK: number,
+    cosPhi: number,
+    sinPhi: number,
+    outDots: Float32Array
+  ): { bestShift: number; bestAbsDot: number; snr: number; sumSq: number } {
+    let diffSrc: Float32Array;
+    let validSrc: Float32Array;
+    let validCount = 0;
+
+    if (Math.abs(deltaK) < 1e-4) {
+      diffSrc = this.pilotDiffAll[1];
+      validSrc = this.pilotValidAll[1];
+      for (let i = 0; i < PILOT_BINS; i++) {
+        if (validSrc[i] > 0) validCount++;
+      }
+    } else {
+      const s1k2 = Math.sqrt(Math.max(1e-6, 1 - deltaK * deltaK));
+      const rP = 0.53; // Ring 1 midpoint
+      const binScale = PILOT_BINS / (2 * Math.PI);
+      diffSrc = this.warpedPilotDiff;
+      validSrc = this.warpedPilotW;
+
+      for (let bin = 0; bin < PILOT_BINS; bin++) {
+        const theta = ((bin + 0.5) / PILOT_BINS) * 2 * Math.PI;
+        const u = rP * Math.cos(theta);
+        const v = rP * Math.sin(theta);
+        // Forward residual boost in ellipse principal frame
+        const uD = cosPhi * u + sinPhi * v;
+        const vD = -sinPhi * u + cosPhi * v;
+        const invDen = 1 / Math.max(0.2, 1 - deltaK * vD);
+        const xe = s1k2 * uD * invDen;
+        const ye = (vD - deltaK) * invDen;
+        const uW = cosPhi * xe - sinPhi * ye;
+        const vW = sinPhi * xe + cosPhi * ye;
+        const rW = Math.hypot(uW, vW);
+
+        let rIdx = -1;
+        if (rW >= 0.06 && rW < 0.38) rIdx = 0;
+        else if (rW >= 0.38 && rW < 0.68) rIdx = 1;
+        else if (rW >= 0.68 && rW <= 0.96) rIdx = 2;
+
+        if (rIdx === -1) {
+          diffSrc[bin] = 0;
+          validSrc[bin] = 0;
+          continue;
+        }
+        let angW = Math.atan2(vW, uW);
+        if (angW < 0) angW += 2 * Math.PI;
+        const binW = Math.floor(angW * binScale) % PILOT_BINS;
+        const w = this.pilotValidAll[rIdx][binW];
+        if (w > 0) {
+          diffSrc[bin] = this.pilotDiffAll[rIdx][binW];
+          validSrc[bin] = 1.0;
+          validCount++;
+        } else {
+          diffSrc[bin] = 0;
+          validSrc[bin] = 0;
+        }
+      }
+    }
+
+    let sumSq = 0;
+    let bestShift = 0;
+    let bestAbsDot = 0;
+    const isFullPilot = validCount === PILOT_BINS;
+    const hasEnoughPilot = validCount >= 24;
+
+    for (let shift = 0; shift < PILOT_BINS; shift++) {
+      let dot = 0;
+      if (isFullPilot) {
+        for (let i = 0; i < PILOT_BINS; i++) {
+          dot += diffSrc[(i + shift) % PILOT_BINS] * PILOT_TEMPLATE[i];
+        }
+      } else if (hasEnoughPilot) {
+        let sumT = 0;
+        let sumW = 0;
+        for (let i = 0; i < PILOT_BINS; i++) {
+          const idx = (i + shift) % PILOT_BINS;
+          const w = validSrc[idx];
+          if (w > 0) {
+            sumT += PILOT_TEMPLATE[i];
+            sumW += w;
+          }
+        }
+        const meanT = sumW > 0 ? sumT / sumW : 0;
+        let normT2 = 0;
+        for (let i = 0; i < PILOT_BINS; i++) {
+          const idx = (i + shift) % PILOT_BINS;
+          const w = validSrc[idx];
+          if (w > 0) {
+            const tc = PILOT_TEMPLATE[i] - meanT;
+            dot += diffSrc[idx] * tc;
+            normT2 += tc * tc;
+          }
+        }
+        if (normT2 > 0.25) {
+          dot /= normT2;
+        } else {
+          dot = 0;
+        }
+      }
+      outDots[shift] = dot;
+      sumSq += dot * dot;
+      const absD = Math.abs(dot);
+      if (absD > bestAbsDot) {
+        bestAbsDot = absD;
+        bestShift = shift;
+      }
+    }
+
+    const rms = Math.sqrt(sumSq / PILOT_BINS) + 1e-6;
+    const snr = bestAbsDot / rms;
+    return { bestShift, bestAbsDot, snr, sumSq };
+  }
+
   private async processBufferedFrame(ellipse: OrbEllipse, timeMs: number): Promise<FrameTelemetry> {
     this.lastProcessedTimeMs = timeMs;
+    this.rsComp.observeFrameTime(timeMs);
+
     const keepWindowMs = this.slotDurationMs * 2.25;
     while (this.frameCount > 0 && timeMs - this.framePool[this.frameHead].timeMs > keepWindowMs) {
       this.frameHead = (this.frameHead + 1) % MAX_FRAME_BUFFER;
@@ -1064,16 +1051,32 @@ export class ParticleCloudDecoder {
     const slotMs = this.slotDurationMs;
     const halfSlot = slotMs * 0.5;
     const edgeGuard = Math.min(8, halfSlot * 0.08);
+    const rsSkewMs = this.rsComp.getSkewMs();
 
-    this.q0Pilot.fill(0);
-    this.q1Pilot.fill(0);
-    this.q2Pilot.fill(0);
-    this.q3Pilot.fill(0);
-    this.q0PilotW.fill(0);
-    this.q1PilotW.fill(0);
-    this.q2PilotW.fill(0);
-    this.q3PilotW.fill(0);
+    // Precompute per-bin vertical ROI offset yFrac ∈ [-0.5, +0.5] for bounded rolling-shutter compensation
+    const cosPhi = Math.cos(ellipse.phi);
+    const sinPhi = Math.sin(ellipse.phi);
+    const m01 = cosPhi * sinPhi * (ellipse.a - ellipse.b);
+    const m11 = sinPhi * sinPhi * ellipse.a + cosPhi * cosPhi * ellipse.b;
+    const invRoi = 1 / ROI_SIZE;
     for (let r = 0; r < 3; r++) {
+      const rMid = r === 0 ? 0.22 : 0.5 * (RING_SPECS[r].rMin + RING_SPECS[r].rMax);
+      const yOut = this.binYFrac[r];
+      for (let bin = 0; bin < PILOT_BINS; bin++) {
+        const theta = ((bin + 0.5) / PILOT_BINS) * 2 * Math.PI;
+        const u = rMid * Math.cos(theta);
+        const v = rMid * Math.sin(theta);
+        const yPx = ellipse.cy + m01 * u + m11 * v;
+        yOut[bin] = Math.max(-0.5, Math.min(0.5, yPx * invRoi - 0.5));
+      }
+      this.q0All[r].fill(0);
+      this.q1All[r].fill(0);
+      this.q2All[r].fill(0);
+      this.q3All[r].fill(0);
+      this.q0AllW[r].fill(0);
+      this.q1AllW[r].fill(0);
+      this.q2AllW[r].fill(0);
+      this.q3AllW[r].fill(0);
       this.firstSum[r].fill(0);
       this.firstW[r].fill(0);
       this.secondSum[r].fill(0);
@@ -1087,78 +1090,56 @@ export class ParticleCloudDecoder {
 
     for (let k = 0; k < this.frameCount; k++) {
       const f = this.framePool[(this.frameHead + k) % MAX_FRAME_BUFFER];
-      const age = timeMs - f.timeMs;
-      if (age < 0 || age > 2 * slotMs) continue;
+      const baseAge = timeMs - f.timeMs;
+      if (baseAge < -rsSkewMs || baseAge > 2 * slotMs + rsSkewMs) continue;
 
-      const pSrc = f.ringSignals[1];
-      const pW = f.ringWeights[1];
-      if (age < halfSlot - edgeGuard) {
+      if (baseAge >= 0 && baseAge < halfSlot - edgeGuard) q0c++;
+      else if (baseAge > halfSlot + edgeGuard && baseAge < slotMs - edgeGuard) q1c++;
+      else if (baseAge > slotMs + edgeGuard && baseAge < 1.5 * slotMs - edgeGuard) q2c++;
+      else if (baseAge > 1.5 * slotMs + edgeGuard && baseAge <= 2 * slotMs - edgeGuard * 0.5) q3c++;
+
+      for (let r = 0; r < 3; r++) {
+        const src = f.ringSignals[r];
+        const srcW = f.ringWeights[r];
+        const yFrac = this.binYFrac[r];
+        const q0 = this.q0All[r], q0W = this.q0AllW[r];
+        const q1 = this.q1All[r], q1W = this.q1AllW[r];
+        const q2 = this.q2All[r], q2W = this.q2AllW[r];
+        const q3 = this.q3All[r], q3W = this.q3AllW[r];
+        const sSum = this.secondSum[r], sW = this.secondW[r];
+        const fSum = this.firstSum[r], fW = this.firstW[r];
+
         for (let i = 0; i < PILOT_BINS; i++) {
-          const w = pW[i];
-          if (w > 0) {
-            this.q0Pilot[i] += pSrc[i] * w;
-            this.q0PilotW[i] += w;
+          const w = srcW[i];
+          if (w <= 0) continue;
+          // Bounded rolling-shutter row-time compensation
+          const age = baseAge - yFrac[i] * rsSkewMs;
+          if (age < -rsSkewMs || age > 2 * slotMs) continue;
+
+          const sigW = src[i] * w;
+          if (age < halfSlot - edgeGuard) {
+            q0[i] += sigW;
+            q0W[i] += w;
+            sSum[i] += sigW;
+            sW[i] += w;
+          } else if (age > halfSlot + edgeGuard && age < slotMs - edgeGuard) {
+            q1[i] += sigW;
+            q1W[i] += w;
+            fSum[i] += sigW;
+            fW[i] += w;
+          } else if (age > slotMs + edgeGuard && age < 1.5 * slotMs - edgeGuard) {
+            q2[i] += sigW;
+            q2W[i] += w;
+          } else if (age > 1.5 * slotMs + edgeGuard && age <= 2 * slotMs - edgeGuard * 0.5) {
+            q3[i] += sigW;
+            q3W[i] += w;
           }
         }
-        for (let r = 0; r < 3; r++) {
-          const dst = this.secondSum[r];
-          const dstW = this.secondW[r];
-          const src = f.ringSignals[r];
-          const srcW = f.ringWeights[r];
-          for (let i = 0; i < PILOT_BINS; i++) {
-            const w = srcW[i];
-            if (w > 0) {
-              dst[i] += src[i] * w;
-              dstW[i] += w;
-            }
-          }
-        }
-        q0c++;
-      } else if (age > halfSlot + edgeGuard && age < slotMs - edgeGuard) {
-        for (let i = 0; i < PILOT_BINS; i++) {
-          const w = pW[i];
-          if (w > 0) {
-            this.q1Pilot[i] += pSrc[i] * w;
-            this.q1PilotW[i] += w;
-          }
-        }
-        for (let r = 0; r < 3; r++) {
-          const dst = this.firstSum[r];
-          const dstW = this.firstW[r];
-          const src = f.ringSignals[r];
-          const srcW = f.ringWeights[r];
-          for (let i = 0; i < PILOT_BINS; i++) {
-            const w = srcW[i];
-            if (w > 0) {
-              dst[i] += src[i] * w;
-              dstW[i] += w;
-            }
-          }
-        }
-        q1c++;
-      } else if (age > slotMs + edgeGuard && age < 1.5 * slotMs - edgeGuard) {
-        for (let i = 0; i < PILOT_BINS; i++) {
-          const w = pW[i];
-          if (w > 0) {
-            this.q2Pilot[i] += pSrc[i] * w;
-            this.q2PilotW[i] += w;
-          }
-        }
-        q2c++;
-      } else if (age > 1.5 * slotMs + edgeGuard && age <= 2 * slotMs - edgeGuard * 0.5) {
-        for (let i = 0; i < PILOT_BINS; i++) {
-          const w = pW[i];
-          if (w > 0) {
-            this.q3Pilot[i] += pSrc[i] * w;
-            this.q3PilotW[i] += w;
-          }
-        }
-        q3c++;
       }
     }
 
     if (q0c === 0 || q1c === 0 || q2c === 0 || q3c === 0) {
-      this.prevPllReIm = 0;
+        this.pllTracker.resetCrossing();
       return {
         ellipse,
         rotationDeg: (wrapAngle(this.lockedThetaRad) * 180) / Math.PI,
@@ -1171,68 +1152,103 @@ export class ParticleCloudDecoder {
       };
     }
 
-    // Balanced half-slot averaging (weighted by glare-free reliability)
-    let validPilotBinCount = 0;
-    for (let i = 0; i < PILOT_BINS; i++) {
-      const w0 = this.q0PilotW[i];
-      const w1 = this.q1PilotW[i];
-      const w2 = this.q2PilotW[i];
-      const w3 = this.q3PilotW[i];
-      if (w0 > 0 && w1 > 0 && w2 > 0 && w3 > 0) {
-        const currMean = 0.5 * (this.q0Pilot[i] / w0 + this.q1Pilot[i] / w1);
-        const prevMean = 0.5 * (this.q2Pilot[i] / w2 + this.q3Pilot[i] / w3);
-        this.pilotDiff[i] = prevMean - currMean;
-        this.pilotValidW[i] = 1.0;
-        validPilotBinCount++;
-      } else {
-        this.pilotDiff[i] = 0;
-        this.pilotValidW[i] = 0;
+    // Balanced half-slot averaging across all 3 rings
+    for (let r = 0; r < 3; r++) {
+      const q0 = this.q0All[r], q0W = this.q0AllW[r];
+      const q1 = this.q1All[r], q1W = this.q1AllW[r];
+      const q2 = this.q2All[r], q2W = this.q2AllW[r];
+      const q3 = this.q3All[r], q3W = this.q3AllW[r];
+      const pOut = this.pilotDiffAll[r];
+      const vOut = this.pilotValidAll[r];
+      for (let i = 0; i < PILOT_BINS; i++) {
+        const w0 = q0W[i], w1 = q1W[i], w2 = q2W[i], w3 = q3W[i];
+        if (w0 > 0 && w1 > 0 && w2 > 0 && w3 > 0) {
+          const currMean = 0.5 * (q0[i] / w0 + q1[i] / w1);
+          const prevMean = 0.5 * (q2[i] / w2 + q3[i] / w3);
+          pOut[i] = prevMean - currMean;
+          vOut[i] = 1.0;
+        } else {
+          pOut[i] = 0;
+          vOut[i] = 0;
+        }
       }
     }
+    this.pilotDiff.set(this.pilotDiffAll[1]);
 
-    // Glare-masked normalized 1D circular cross-correlation over 72 shifts
-    // Prevents occluded/glared pilot lobes from biasing rotation lock away from the true angle
+    // Stage B: Hybrid Projective Boost Search (resolves 2-fold tilt-sign duality + vanishing line)
+    const appliedK = ellipse.projK ?? 0;
+    let bestDeltaK = 0;
     let sumSq = 0;
-    const isFullPilot = validPilotBinCount === PILOT_BINS;
-    const hasEnoughPilot = validPilotBinCount >= 24;
-    for (let shift = 0; shift < PILOT_BINS; shift++) {
-      let dot = 0;
-      if (isFullPilot) {
-        for (let i = 0; i < PILOT_BINS; i++) {
-          dot += this.pilotDiff[(i + shift) % PILOT_BINS] * PILOT_TEMPLATE[i];
-        }
-      } else if (hasEnoughPilot) {
-        let sumT = 0;
-        let sumW = 0;
-        for (let i = 0; i < PILOT_BINS; i++) {
-          const idx = (i + shift) % PILOT_BINS;
-          const w = this.pilotValidW[idx];
-          if (w > 0) {
-            sumT += PILOT_TEMPLATE[i];
-            sumW += w;
+
+    const maxPhysK = Math.min(
+      0.35,
+      0.72 * Math.sqrt(Math.max(0, 1 - ellipse.aspectRatio * ellipse.aspectRatio))
+    );
+
+    if (maxPhysK >= 0.05) {
+      if (this.geomTracker.getProjKConfidence() < 0.5) {
+        // Acquisition sweep over physically plausible residual boosts with EMA smoothing
+        let bestGridIdx = 6; // deltaK = 0
+        let bestGridScore = -1;
+        let bestSnrForLock = 0;
+        for (let g = 0; g < PROJ_GRID_DELTAS.length; g++) {
+          const dk = PROJ_GRID_DELTAS[g];
+          if (Math.abs(dk) > maxPhysK) continue;
+          const ev = this.evalPilotForDeltaK(dk, cosPhi, sinPhi, this.candDots);
+          const qScore = ev.bestAbsDot * ev.snr;
+          this.projGridEma[g] = 0.72 * this.projGridEma[g] + 0.28 * qScore;
+          if (this.projGridEma[g] > bestGridScore) {
+            bestGridScore = this.projGridEma[g];
+            bestGridIdx = g;
+            bestSnrForLock = ev.snr;
           }
         }
-        const meanT = sumW > 0 ? sumT / sumW : 0;
-        let normT2 = 0;
-        for (let i = 0; i < PILOT_BINS; i++) {
-          const idx = (i + shift) % PILOT_BINS;
-          const w = this.pilotValidW[idx];
-          if (w > 0) {
-            const tc = PILOT_TEMPLATE[i] - meanT;
-            dot += this.pilotDiff[idx] * tc;
-            normT2 += tc * tc;
+        bestDeltaK = PROJ_GRID_DELTAS[bestGridIdx];
+        const finalEv = this.evalPilotForDeltaK(bestDeltaK, cosPhi, sinPhi, this.rawDots);
+        sumSq = finalEv.sumSq;
+        if (bestSnrForLock > 1.55 && finalEv.bestAbsDot > 0.015) {
+          const prevConf = this.geomTracker.getProjKConfidence();
+          const lockedK = this.geomTracker.updateProjK(appliedK, bestDeltaK, bestSnrForLock);
+          ellipse.projK = lockedK;
+          if (prevConf < 0.5 && Math.abs(lockedK) > 0.06) {
+            // Gently damp pre-rectification rotation EMA without zeroing on a zero-crossing frame
+            for (let s = 0; s < PILOT_BINS; s++) this.rotationPowerEma[s] *= 0.35;
           }
         }
-        if (normT2 > 0.25) {
-          // Unbiased amplitude gain matching full-pilot unit-norm projection (no step jump)
-          dot /= normT2;
-        } else {
-          dot = 0;
+      } else {
+        // Locked fine tracking over {-0.03, 0, +0.03}
+        let bestScore = -1;
+        let bestSnr = 0;
+        for (let g = 0; g < PROJ_REFINE_DELTAS.length; g++) {
+          const dk = PROJ_REFINE_DELTAS[g];
+          const ev = this.evalPilotForDeltaK(dk, cosPhi, sinPhi, this.candDots);
+          // Slight preference for dk=0 to avoid jitter
+          const score = ev.bestAbsDot * ev.snr * (dk === 0 ? 1.03 : 1.0);
+          if (score > bestScore) {
+            bestScore = score;
+            bestDeltaK = dk;
+            bestSnr = ev.snr;
+          }
+        }
+        const finalEv = this.evalPilotForDeltaK(bestDeltaK, cosPhi, sinPhi, this.rawDots);
+        sumSq = finalEv.sumSq;
+        if (bestDeltaK !== 0 && bestSnr > 1.65) {
+          ellipse.projK = this.geomTracker.updateProjK(appliedK, bestDeltaK, bestSnr);
         }
       }
-      this.rawDots[shift] = dot;
-      sumSq += dot * dot;
-      this.rotationPowerEma[shift] = 0.85 * this.rotationPowerEma[shift] + 0.15 * (dot * dot);
+    } else {
+      const finalEv = this.evalPilotForDeltaK(0, cosPhi, sinPhi, this.rawDots);
+      sumSq = finalEv.sumSq;
+    }
+
+    // Update true projected center (u=0, v=0) on telemetry
+    projectiveTrueCenter(ellipse.cx, ellipse.cy, ellipse.b, ellipse.phi, ellipse.projK ?? 0, this.trueCtrOut);
+    ellipse.trueCx = this.trueCtrOut[0];
+    ellipse.trueCy = this.trueCtrOut[1];
+
+    for (let shift = 0; shift < PILOT_BINS; shift++) {
+      const d = this.rawDots[shift];
+      this.rotationPowerEma[shift] = 0.85 * this.rotationPowerEma[shift] + 0.15 * (d * d);
     }
 
     let bestShift = 0;
@@ -1277,7 +1293,7 @@ export class ParticleCloudDecoder {
 
     this.poolBinsToZonesZeroGc(candidateTheta);
 
-    // 2.5 Hz Complex PLL over sliding 2*slotMs window (zero-GC circular buffer)
+    // 2.5 Hz Complex DFT observation over sliding 2*slotMs window (zero-GC circular buffer)
     const signedDot = this.rawDots[bestShift];
     const pIdx = (this.pllHead + this.pllCount) % MAX_FRAME_BUFFER;
     if (this.pllCount === MAX_FRAME_BUFFER) {
@@ -1309,27 +1325,24 @@ export class ParticleCloudDecoder {
     pllRe /= pllN;
     pllIm /= pllN;
     const pllMag = Math.hypot(pllRe, pllIm);
-    const currReIm = pllRe * pllIm;
 
-    let slotFired = false;
+    // Decoupled 2-state phase-wrapped [φ, ω] PLL
     const minPllMag = 0.008;
-    const refractoryMs = slotMs * 0.72;
+    const slotFired = this.pllTracker.step(
+      timeMs,
+      pllRe,
+      pllIm,
+      pllMag,
+      this.pllCount,
+      minPllMag,
+      this.pllStepOut
+    );
 
-    if (
-      this.pllCount >= 6 &&
-      pllMag > minPllMag &&
-      this.prevPllReIm <= 0 &&
-      currReIm > 0 &&
-      timeMs - this.lastSlotFireMs >= refractoryMs
-    ) {
+    if (slotFired) {
       this.lockedThetaRad = candidateTheta;
       this.pilotLocked = true;
-      this.lastSlotFireMs = timeMs;
-      slotFired = true;
 
-      const span = currReIm - this.prevPllReIm;
-      const alpha = span > 1e-12 ? Math.max(0, Math.min(1, -this.prevPllReIm / span)) : 0.5;
-
+      const alpha = this.pllStepOut[1];
       const slotRingIdx = (this.softSlotHead + this.softSlotCount) % MAX_SOFT_SLOT_RING;
       if (this.softSlotCount === MAX_SOFT_SLOT_RING) {
         this.softSlotHead = (this.softSlotHead + 1) % MAX_SOFT_SLOT_RING;
@@ -1367,7 +1380,6 @@ export class ParticleCloudDecoder {
       }
     }
 
-    this.prevPllReIm = currReIm;
     this.prevZoneDiffs.set(this.zoneDiffs);
 
     return {
