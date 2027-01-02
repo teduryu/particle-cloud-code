@@ -1372,6 +1372,32 @@ export class ParticleCloudDecoder {
     this.lastProcessedTimeMs = timeMs;
     this.rsComp.observeFrameTime(timeMs);
 
+    // Defer initial pilot/projK acquisition while severely tilted or cropped (AR < 0.72),
+    // e.g. partial orb slivers while raising the phone, keeping signal buffers clean until framed.
+    if (!this.pilotLocked && ellipse.tiltWarning) {
+      this.frameHead = 0;
+      this.frameCount = 0;
+      this.rotationPowerEma.fill(0);
+      this.projGridEma.fill(0);
+      this.pilotDcInitialized = false;
+      this.zoneExtInit.fill(0);
+      this.zoneDcFlipCount.fill(0);
+      this.lockAcquireStreak = 0;
+      this.pllTracker.resetCrossing();
+      return {
+        ellipse,
+        rotationDeg: (wrapAngle(this.lockedThetaRad) * 180) / Math.PI,
+        pilotSnr: 0,
+        pilotLocked: false,
+        slotFired: false,
+        pilotAmp: 0,
+        onesRatio: this.lastOnesRatio,
+        assembler: this.assembler.getStatus(),
+        zoneDiffs: this.emptyDiff,
+        pilotRingDiff: this.emptyPilot,
+      };
+    }
+
     const keepWindowMs = this.slotDurationMs * 4.25;
     while (this.frameCount > 0 && timeMs - this.framePool[this.frameHead].timeMs > keepWindowMs) {
       this.frameHead = (this.frameHead + 1) % MAX_FRAME_BUFFER;
@@ -1597,7 +1623,7 @@ export class ParticleCloudDecoder {
         this.evalPilotForDeltaK(bestDeltaK, cosPhi, sinPhi, this.rawDots, this.rawDotsRe, this.rawDotsIm);
         const finalAbsDot = this.pilotEvalOut[1];
         sumSq = this.pilotEvalOut[3];
-        if (bestSnrForLock > 2.25 && finalAbsDot > 0.012) {
+        if (!ellipse.tiltWarning && bestSnrForLock > 2.25 && finalAbsDot > 0.012) {
           const prevConf = this.geomTracker.getProjKConfidence();
           const lockedK = this.geomTracker.updateProjK(appliedK, bestDeltaK, bestSnrForLock);
           ellipse.projK = lockedK;
@@ -1732,27 +1758,33 @@ export class ParticleCloudDecoder {
 
     if (slotFired) {
       if (!this.pilotLocked) {
-        const strongAcq = snr >= 1.95 && this.pilotAmpEma >= 0.0075;
-        const marginalAcq = snr >= 1.65 && this.pilotAmpEma >= 0.007;
-        if (strongAcq) {
-          this.lockedThetaRad = candidateTheta;
-          this.pilotLocked = true;
+        // Defer initial pilot lock while the orb is severely tilted or cropped (AR < 0.72),
+        // e.g. partial slivers while raising the phone, so we don't lock onto a false angle.
+        if (ellipse.tiltWarning) {
           this.lockAcquireStreak = 0;
-          this.rotJumpStreak = 0;
-          this.lowSnrStreak = 0;
-          this.rotDisagreeStreak = 0;
-        } else if (marginalAcq) {
-          this.lockAcquireStreak++;
-          if (this.lockAcquireStreak >= 2) {
+        } else {
+          const strongAcq = snr >= 1.95 && this.pilotAmpEma >= 0.0075;
+          const marginalAcq = snr >= 1.65 && this.pilotAmpEma >= 0.007;
+          if (strongAcq) {
             this.lockedThetaRad = candidateTheta;
             this.pilotLocked = true;
             this.lockAcquireStreak = 0;
             this.rotJumpStreak = 0;
             this.lowSnrStreak = 0;
             this.rotDisagreeStreak = 0;
+          } else if (marginalAcq) {
+            this.lockAcquireStreak++;
+            if (this.lockAcquireStreak >= 2) {
+              this.lockedThetaRad = candidateTheta;
+              this.pilotLocked = true;
+              this.lockAcquireStreak = 0;
+              this.rotJumpStreak = 0;
+              this.lowSnrStreak = 0;
+              this.rotDisagreeStreak = 0;
+            }
+          } else {
+            this.lockAcquireStreak = 0;
           }
-        } else {
-          this.lockAcquireStreak = 0;
         }
       } else {
         if (snr < 1.35 || this.pilotAmpEma < 0.006) {

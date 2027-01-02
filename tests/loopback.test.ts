@@ -300,4 +300,59 @@ describe('Phase 1 Synthetic Optical Channel Loopback', () => {
     }
     expect(decodedText).toBe(target);
   });
+
+  it('defers initial pilot lock while ellipse.tiltWarning (AR < 0.72) is active and locks cleanly once framed', async () => {
+    const target = 'https://teduryu.github.io/particle-cloud-code/';
+    const encoded = await encodeMessage(target, 3, true);
+    const decoder = new ParticleCloudDecoder(DEFAULT_SLOT_DURATION_MS);
+    const rng = mulberry32(20270103);
+
+    const frameDt = 1000 / 30;
+    let timeMs = 137;
+
+    // 1. Feed 20 frames of severely tilted/cropped orb (55° -> AR ≈ 0.57 < 0.72 -> tiltWarning=true)
+    let sawTiltWarning = false;
+    for (let f = 0; f < 20; f++) {
+      timeMs += frameDt;
+      const rgba = synthesizeCameraFrame(
+        encoded,
+        timeMs,
+        { rotationDeg: 42, tiltDeg: 55, tremorPx: 1.0, noiseSigma: 4, theme: 'light' },
+        rng
+      );
+      const tel = await decoder.processFrame(rgba, timeMs);
+      if (tel.ellipse.valid && tel.ellipse.tiltWarning) {
+        sawTiltWarning = true;
+        expect(tel.pilotLocked).toBe(false);
+      }
+    }
+    expect(sawTiltWarning).toBe(true);
+
+    // 2. Frame the orb properly (tiltDeg=10°, default tiltAxisDeg=25° -> effective rot ≈ 25°) and verify rapid lock & 3-block decode
+    let lockedFrame = -1;
+    let finalRotDeg = -1;
+    let decodedText: string | null = null;
+    for (let f = 0; f < 180; f++) {
+      timeMs += frameDt;
+      const rgba = synthesizeCameraFrame(
+        encoded,
+        timeMs,
+        { rotationDeg: 0, tiltDeg: 10, tremorPx: 1.5, noiseSigma: 4, theme: 'light' },
+        rng
+      );
+      const tel = await decoder.processFrame(rgba, timeMs);
+      if (lockedFrame === -1 && tel.pilotLocked) {
+        lockedFrame = f;
+      }
+      if (tel.assembler.complete && tel.assembler.text !== null) {
+        finalRotDeg = tel.rotationDeg;
+        decodedText = tel.assembler.text;
+        break;
+      }
+    }
+    expect(lockedFrame).toBeGreaterThanOrEqual(0);
+    expect(lockedFrame).toBeLessThan(15);
+    expect(Math.abs(finalRotDeg - 25)).toBeLessThan(5);
+    expect(decodedText).toBe(target);
+  });
 });

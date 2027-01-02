@@ -410,17 +410,19 @@ export class PhaseWrappedPll {
       ) {
         slotFired = true;
         this.lastFiredSlotIdx = currSlotIdx;
-        this.lastSlotFireMs = timeMs;
         const targetPhase = currSlotIdx * Math.PI;
         if (prevUnwrapped >= targetPhase) {
-          // Refractory-delayed fire: current frame is at/nearest the true boundary
-          alpha = 1.0;
+          // Refractory-delayed fire: crossing already occurred at/before the previous frame
+          alpha = 0.0;
         } else {
           alpha =
             clampedStep > 1e-9
               ? Math.max(0, Math.min(1, (targetPhase - prevUnwrapped) / clampedStep))
               : 0.5;
         }
+        // Stamp lastSlotFireMs at the interpolated crossing time so a near-zero-alpha fire
+        // never shifts the refractory window +1 frame late and deadlocks subsequent slots.
+        this.lastSlotFireMs = timeMs - (1 - alpha) * dtMs;
       }
     } else if (this.dipFrames > 2) {
       this.crossingArmed = false;
