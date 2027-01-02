@@ -3,7 +3,7 @@ import {
   COLOR_CYAN_RGB,
   COLOR_DEEP_BLUE_RGB,
   COLOR_DEEP_CYAN_RGB,
-  computeZoneModulation,
+  computeDbpskZoneModulation,
   DEFAULT_RAMP_MS,
   DEFAULT_SLOT_DURATION_MS,
 } from '../core/modem.ts';
@@ -382,16 +382,10 @@ function computeExposureAveragedModulation(
   out.fill(0);
   const n = exposureMs > 0 ? samples : 1;
   const invN = 1 / n;
-  const numSlots = msg.slots.length;
-
   for (let s = 0; s < n; s++) {
     const frac = n === 1 ? 0 : (s + 0.5) / n - 0.5;
     const t = tCenterMs + frac * exposureMs;
-    const rawIdx = Math.floor(t / slotDurationMs);
-    const slotIdx = ((rawIdx % numSlots) + numSlots) % numSlots;
-    // Shift t into non-negative periodic domain for computeZoneModulation
-    const tMod = t >= 0 ? t : t + Math.ceil(-t / (slotDurationMs * 2)) * slotDurationMs * 2;
-    computeZoneModulation(msg.slots[slotIdx], tMod, slotDurationMs, DEFAULT_RAMP_MS, modTmp);
+    computeDbpskZoneModulation(msg.dbpskStates, t, slotDurationMs, DEFAULT_RAMP_MS, modTmp);
     for (let z = 0; z < TOTAL_ZONES; z++) {
       out[z] += modTmp[z] * invN;
     }

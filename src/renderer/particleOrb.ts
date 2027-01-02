@@ -3,7 +3,7 @@ import {
   COLOR_CYAN_RGB,
   COLOR_DEEP_BLUE_RGB,
   COLOR_DEEP_CYAN_RGB,
-  computeZoneModulation,
+  computeDbpskZoneModulation,
   DEFAULT_RAMP_MS,
   DEFAULT_SLOT_DURATION_MS,
 } from '../core/modem.ts';
@@ -59,7 +59,7 @@ uniform float uChromaDepth;
 uniform float uReducedMotion;
 uniform float uDensityScale; // 1.0 for RGBA16F, 0.22 for scaled RGBA8 fallback
 uniform float uMaxPointSize;
-uniform float uZoneMod[28];
+uniform float uZoneMod[36];
 
 out float vModT;
 out float vDensity;
@@ -125,10 +125,10 @@ float sampleModField(vec2 uv) {
 
   float m0 = sampleRingSmooth(0, 4, theta);
   float m1 = sampleRingSmooth(4, 12, theta);
-  float m2 = sampleRingSmooth(16, 12, theta);
+  float m2 = sampleRingSmooth(16, 20, theta);
 
-  float b01 = smoothstep(0.34, 0.42, r);
-  float b12 = smoothstep(0.64, 0.72, r);
+  float b01 = smoothstep(0.32, 0.40, r);
+  float b12 = smoothstep(0.62, 0.70, r);
   float m = mix(mix(m0, m1, b01), m2, b12);
 
   float coreFade = smoothstep(0.02, 0.08, r);
@@ -853,7 +853,7 @@ export class ParticleOrbRenderer {
       return { slotIndex: 0, blockIndex: 0, totalBlocks: 0 };
     }
     const slotIndex = Math.floor(timeMs / this.options.slotDurationMs) % this.message.slots.length;
-    const blockIndex = Math.floor(slotIndex / 8);
+    const blockIndex = Math.floor(slotIndex / this.message.profile.slots);
     return {
       slotIndex,
       blockIndex,
@@ -865,13 +865,11 @@ export class ParticleOrbRenderer {
     if (this.contextLost) return;
     if (this.needsResize) this.resize();
     const gl = this.gl;
-    if (this.message && this.message.slots.length > 0) {
-      const slotMs = this.options.slotDurationMs;
-      const slotIdx = Math.floor(timeMs / slotMs) % this.message.slots.length;
-      computeZoneModulation(
-        this.message.slots[slotIdx],
+    if (this.message && this.message.dbpskStates.length > 0) {
+      computeDbpskZoneModulation(
+        this.message.dbpskStates,
         timeMs,
-        slotMs,
+        this.options.slotDurationMs,
         DEFAULT_RAMP_MS,
         this.zoneMod
       );

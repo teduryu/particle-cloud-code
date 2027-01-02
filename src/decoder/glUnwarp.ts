@@ -61,9 +61,9 @@ void main() {
   float ringIdx = floor(rowF / 4.0);
   float subRow = (mod(rowF, 4.0) + 0.5) * 0.25; // 0.125, 0.375, 0.625, 0.875
 
-  // Ring radial bounds matching zones.ts (with 0.03 margin inside each ring)
-  float rMin = ringIdx < 0.5 ? 0.08 : (ringIdx < 1.5 ? 0.41 : 0.71);
-  float rMax = ringIdx < 0.5 ? 0.35 : (ringIdx < 1.5 ? 0.65 : 0.93);
+  // Ring radial bounds matching v5 zones.ts [0..0.36, 0.36..0.66, 0.66..0.96] (with 0.03 margin)
+  float rMin = ringIdx < 0.5 ? 0.08 : (ringIdx < 1.5 ? 0.39 : 0.69);
+  float rMax = ringIdx < 0.5 ? 0.33 : (ringIdx < 1.5 ? 0.63 : 0.93);
   float r = mix(rMin, rMax, subRow);
 
   // Canonical unit-disk coordinates (u, v)

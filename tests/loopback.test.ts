@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_SLOT_DURATION_MS } from '../src/core/modem.ts';
+import { DEFAULT_SLOT_DURATION_MS, FAST_60FPS_SLOT_DURATION_MS } from '../src/core/modem.ts';
 import { encodeMessage } from '../src/core/protocol.ts';
 import { ParticleCloudDecoder } from '../src/decoder/cvPipeline.ts';
 import { OpticalChannelParams, synthesizeCameraFrame } from '../src/simulator/opticalChannel.ts';
@@ -21,7 +21,8 @@ async function runOpticalLoopback(
   maxSeconds = 8
 ) {
   const encoded = await encodeMessage(text, 1, true);
-  const decoder = new ParticleCloudDecoder(DEFAULT_SLOT_DURATION_MS);
+  const slotMs = params.slotDurationMs ?? DEFAULT_SLOT_DURATION_MS;
+  const decoder = new ParticleCloudDecoder(slotMs);
   const rng = mulberry32(4242);
 
   const frameDt = 1000 / fps;
@@ -105,5 +106,26 @@ describe('Phase 1 Synthetic Optical Channel Loopback', () => {
     );
     expect(res.totalBlocks).toBeGreaterThan(2);
     expect(res.decodedText).toBe(target);
+  });
+
+  it('decodes 16-byte payload under 60fps fast profile (66.7ms DBPSK) in under 1.0s', async () => {
+    const target = 'QuickStart-v5.0!';
+    expect(new TextEncoder().encode(target).length).toBe(16);
+    const res = await runOpticalLoopback(
+      target,
+      60,
+      {
+        slotDurationMs: FAST_60FPS_SLOT_DURATION_MS,
+        rotationDeg: 215,
+        tiltDeg: 20,
+        tiltAxisDeg: 15,
+        tremorPx: 3.0,
+        noiseSigma: 6,
+        theme: 'light',
+      },
+      4
+    );
+    expect(res.decodedText).toBe(target);
+    expect(res.lockTimeSec).toBeLessThan(1.0);
   });
 });

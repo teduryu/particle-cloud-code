@@ -271,8 +271,10 @@ export class PhaseWrappedPll {
   private lastTimeMs = -Infinity;
   private lastSlotFireMs = -1e9;
   private phaseRad = 0;
+  private unwrappedPhase = 0;
+  private lastFiredSlotIdx = -1e9;
   private omegaRadPerMs: number;
-  private prevSin2 = NaN; // NaN sentinel prevents spurious trigger after resetCrossing()
+  private crossingArmed = false;
   private dipFrames = 0;
 
   constructor(slotDurationMs: number) {
@@ -281,7 +283,7 @@ export class PhaseWrappedPll {
     this.minOmega = this.omega0 * 0.96;
     this.maxOmega = this.omega0 * 1.04;
     this.maxDeltaOmega = this.omega0 * 0.004;
-    this.refractoryMs = slotDurationMs * 0.72;
+    this.refractoryMs = slotDurationMs * 0.78;
   }
 
   reset(): void {
@@ -289,18 +291,22 @@ export class PhaseWrappedPll {
     this.lastTimeMs = -Infinity;
     this.lastSlotFireMs = -1e9;
     this.phaseRad = 0;
+    this.unwrappedPhase = 0;
+    this.lastFiredSlotIdx = -1e9;
     this.omegaRadPerMs = this.omega0;
-    this.prevSin2 = NaN;
+    this.crossingArmed = false;
     this.dipFrames = 0;
   }
 
   resetCrossing(): void {
-    this.prevSin2 = NaN;
+    this.crossingArmed = false;
     this.dipFrames = 0;
   }
 
   /**
    * Step the phase-wrapped PLL with the current sliding-window complex DFT observation.
+   * Uses unwrapped integer-π phase crossing (immune to 120°–150°/frame aliasing at 24–30 fps
+   * with 100 ms slots) and exact linear sub-frame interpolation alpha in [0, 1].
    * Writes [slotFired ? 1 : 0, alpha] into `outPair`.
    */
   step(
@@ -314,12 +320,15 @@ export class PhaseWrappedPll {
   ): boolean {
     const obsPhase = Math.atan2(pllIm, pllRe);
 
-    if (!this.initialized || timeMs - this.lastTimeMs > 400) {
+    if (!this.initialized || timeMs <= this.lastTimeMs || timeMs - this.lastTimeMs > 400) {
       if (pllMag > minPllMag * 0.5 && pllCount >= 4) {
         this.phaseRad = obsPhase;
+        this.unwrappedPhase = obsPhase;
+        this.lastFiredSlotIdx = Math.floor(obsPhase / Math.PI);
         this.omegaRadPerMs = this.omega0;
-        this.prevSin2 = Math.sin(2 * this.phaseRad);
         this.initialized = true;
+        this.crossingArmed = true;
+        this.dipFrames = 0;
         this.lastTimeMs = timeMs;
       }
       outPair[0] = 0;
@@ -330,52 +339,67 @@ export class PhaseWrappedPll {
     const dtMs = Math.max(1, timeMs - this.lastTimeMs);
     this.lastTimeMs = timeMs;
 
-    // Predict phase forward
-    const predPhase = wrapPi(this.phaseRad + this.omegaRadPerMs * dtMs);
+    // 1. Predict phase from angular velocity
+    const nomStep = this.omegaRadPerMs * dtMs;
+    const predPhase = wrapPi(this.phaseRad + nomStep);
+    let stepDelta = nomStep;
 
+    // 2. Update if pilot observation has sufficient SNR
     if (pllMag > minPllMag * 0.5) {
+      this.dipFrames = 0;
       // Phase-wrapped innovation strictly in [-π, π)
       const err = wrapPi(obsPhase - predPhase);
-      const gainP = pllMag > minPllMag * 2.0 ? 0.55 : 0.35;
+      const gainP = pllMag > minPllMag * 2.0 ? 0.24 : 0.14;
       // Continuous-time integral gain proportional to dtMs (frame-rate invariant across 24–60 fps)
       const ki = 3e-7;
       const dOmega = Math.max(-this.maxDeltaOmega, Math.min(this.maxDeltaOmega, ki * err * dtMs));
-      this.phaseRad = wrapPi(predPhase + gainP * err);
+      const corr = gainP * err;
+      this.phaseRad = wrapPi(predPhase + corr);
+      stepDelta = nomStep + corr;
       this.omegaRadPerMs = Math.max(
         this.minOmega,
         Math.min(this.maxOmega, this.omegaRadPerMs + dOmega)
       );
     } else {
-      // Coast on frequency estimate during brief signal dips
+      // Coast on frequency estimate during brief signal dips (up to 3 frames)
+      this.dipFrames++;
       this.phaseRad = predPhase;
     }
 
-    const currSin2 = Math.sin(2 * this.phaseRad);
+    const prevUnwrapped = this.unwrappedPhase;
+    const clampedStep = Math.max(-0.5, Math.min(Math.PI * 1.4, stepDelta));
+    this.unwrappedPhase = prevUnwrapped + clampedStep;
+
     let slotFired = false;
     let alpha = 0.5;
 
-    if (pllMag > minPllMag) {
-      this.dipFrames = 0;
+    if (!this.crossingArmed) {
+      this.lastFiredSlotIdx = Math.floor(this.unwrappedPhase / Math.PI);
+      if (pllMag > minPllMag) {
+        this.crossingArmed = true;
+      }
+    } else if (this.dipFrames <= 2 && pllCount >= 5) {
+      const currSlotIdx = Math.floor(this.unwrappedPhase / Math.PI);
       if (
-        Number.isFinite(this.prevSin2) &&
-        pllCount >= 6 &&
-        this.prevSin2 <= 0 &&
-        currSin2 > 0 &&
+        currSlotIdx > this.lastFiredSlotIdx &&
         timeMs - this.lastSlotFireMs >= this.refractoryMs
       ) {
         slotFired = true;
+        this.lastFiredSlotIdx = currSlotIdx;
         this.lastSlotFireMs = timeMs;
-        const span = currSin2 - this.prevSin2;
-        alpha = span > 1e-12 ? Math.max(0, Math.min(1, -this.prevSin2 / span)) : 0.5;
+        const targetPhase = currSlotIdx * Math.PI;
+        if (prevUnwrapped >= targetPhase) {
+          // Refractory-delayed fire: current frame is at/nearest the true boundary
+          alpha = 1.0;
+        } else {
+          alpha =
+            clampedStep > 1e-9
+              ? Math.max(0, Math.min(1, (targetPhase - prevUnwrapped) / clampedStep))
+              : 0.5;
+        }
       }
-      this.prevSin2 = currSin2;
-    } else {
-      // Preserve prevSin2 across a 1-frame dip at a zero-crossing; invalidate on >=2 dipped frames
-      // so signal recovery mid-slot cannot trigger a late/off-phase slot.
-      this.dipFrames++;
-      if (this.dipFrames >= 2) {
-        this.prevSin2 = NaN;
-      }
+    } else if (this.dipFrames > 3) {
+      this.crossingArmed = false;
     }
 
     outPair[0] = slotFired ? 1 : 0;

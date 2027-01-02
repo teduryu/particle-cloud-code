@@ -70,7 +70,7 @@ async function updateEncodedMessage() {
     const compTag = activeEncoded.compressed ? ' (deflate圧縮)' : '';
     statBytes.textContent = `${activeEncoded.rawByteLength} B → ${activeEncoded.encodedByteLength} B${compTag}`;
     statBlocks.textContent = `${activeEncoded.totalBlocks} ブロック`;
-    const etaSec = (activeEncoded.totalBlocks * 8 * DEFAULT_SLOT_DURATION_MS) / 1000;
+    const etaSec = (activeEncoded.slots.length * DEFAULT_SLOT_DURATION_MS) / 1000;
     statEta.textContent = `推定 ${etaSec.toFixed(1)} 秒`;
   } catch (err) {
     statBytes.textContent = err instanceof Error ? err.message : 'エンコードエラー';
@@ -150,7 +150,7 @@ function drawDebugHud(
   ctx.ellipse(e.cx * sx, e.cy * sy, e.a * sx, e.b * sy, e.phi, 0, Math.PI * 2);
   ctx.stroke();
 
-  // Draw 28 zone temporal difference dots
+  // Draw 36 zone temporal difference dots
   const c = Math.cos(e.phi);
   const s = Math.sin(e.phi);
   const m00 = c * c * e.a + s * s * e.b;

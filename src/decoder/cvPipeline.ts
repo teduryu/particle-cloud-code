@@ -2,10 +2,13 @@ import {
   DEFAULT_SLOT_DURATION_MS,
 } from '../core/modem.ts';
 import { AssemblerStatus, CarouselAssembler } from '../core/protocol.ts';
+import { RS_PROFILE_SHORT, RS_PROFILE_STANDARD } from '../core/rs.ts';
 import {
   DATA_ZONE_LIST,
+  DATA_ZONES,
   PILOT_ANGLES_DEG,
   PILOT_RING_INDEX,
+  PILOT_ZONE_LIST,
   RING_SPECS,
   sampleZoneIndex,
   TOTAL_ZONES,
@@ -104,7 +107,8 @@ function medianSorted(arr: Float32Array, n: number): number {
   return (n & 1) === 1 ? arr[mid] : 0.5 * (arr[mid - 1] + arr[mid]);
 }
 
-const UNLOCKED_CAROUSEL_PERIODS = [8, 16, 24] as const;
+const UNLOCKED_CAROUSEL_PERIODS_SHORT = [8, 16, 24] as const;
+const UNLOCKED_CAROUSEL_PERIODS_STD = [12, 24, 36, 48] as const;
 
 /**
  * Zero-allocation 1-pass Median + MAD + Tukey Biweight robust estimator (c = 4.685).
@@ -173,11 +177,14 @@ function tukeyBiweight1Pass(
 
 function buildPilotTemplate(): Float32Array {
   const tmpl = new Float32Array(PILOT_BINS);
+  // Outer Ring 2 has 20 sectors (18° = 3.6 bins wide); use sub-bin centered triangular weights
   for (const deg of PILOT_ANGLES_DEG) {
-    const centerBin = Math.round((deg / 360) * PILOT_BINS) % PILOT_BINS;
+    const centerF = (deg / 360) * PILOT_BINS;
+    const centerBin = Math.round(centerF);
     for (let offset = -2; offset <= 2; offset++) {
-      const bin = (centerBin + offset + PILOT_BINS) % PILOT_BINS;
-      const w = offset === 0 ? 1.0 : Math.abs(offset) === 1 ? 0.75 : 0.35;
+      const bin = ((centerBin + offset) % PILOT_BINS + PILOT_BINS) % PILOT_BINS;
+      const dist = Math.abs(centerBin + offset - centerF);
+      const w = Math.max(0, 1 - dist / 2.0);
       tmpl[bin] += w;
     }
   }
@@ -221,7 +228,7 @@ function evalPixelInkWeight(
 
   if (!isDarkBg) {
     // Reject soft non-clipped desaturated glare on Light Mode
-    if (lum > Math.max(210, bgLum * 0.90) && chroma < 22) return 0;
+    if (lum > Math.max(225, bgLum * 0.94) && chroma < 10) return 0;
     const dR = bgR - r;
     const dG = bgG - g;
     const dB = bgB - b;
@@ -476,16 +483,6 @@ export class ParticleCloudDecoder {
     new Float32Array(PILOT_BINS),
     new Float32Array(PILOT_BINS),
   ];
-  private readonly q2All: [Float32Array, Float32Array, Float32Array] = [
-    new Float32Array(PILOT_BINS),
-    new Float32Array(PILOT_BINS),
-    new Float32Array(PILOT_BINS),
-  ];
-  private readonly q3All: [Float32Array, Float32Array, Float32Array] = [
-    new Float32Array(PILOT_BINS),
-    new Float32Array(PILOT_BINS),
-    new Float32Array(PILOT_BINS),
-  ];
   private readonly q0AllW: [Float32Array, Float32Array, Float32Array] = [
     new Float32Array(PILOT_BINS),
     new Float32Array(PILOT_BINS),
@@ -496,17 +493,22 @@ export class ParticleCloudDecoder {
     new Float32Array(PILOT_BINS),
     new Float32Array(PILOT_BINS),
   ];
-  private readonly q2AllW: [Float32Array, Float32Array, Float32Array] = [
+  private readonly pilotReAll: [Float32Array, Float32Array, Float32Array] = [
     new Float32Array(PILOT_BINS),
     new Float32Array(PILOT_BINS),
     new Float32Array(PILOT_BINS),
   ];
-  private readonly q3AllW: [Float32Array, Float32Array, Float32Array] = [
+  private readonly pilotImAll: [Float32Array, Float32Array, Float32Array] = [
     new Float32Array(PILOT_BINS),
     new Float32Array(PILOT_BINS),
     new Float32Array(PILOT_BINS),
   ];
-  private readonly pilotDiffAll: [Float32Array, Float32Array, Float32Array] = [
+  private readonly pilotDcAll: [Float32Array, Float32Array, Float32Array] = [
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+  ];
+  private readonly pilotWAll: [Float32Array, Float32Array, Float32Array] = [
     new Float32Array(PILOT_BINS),
     new Float32Array(PILOT_BINS),
     new Float32Array(PILOT_BINS),
@@ -522,33 +524,22 @@ export class ParticleCloudDecoder {
     new Float32Array(PILOT_BINS),
   ];
   private readonly candDots = new Float32Array(PILOT_BINS);
-  private readonly warpedPilotDiff = new Float32Array(PILOT_BINS);
+  private readonly candDotsRe = new Float32Array(PILOT_BINS);
+  private readonly candDotsIm = new Float32Array(PILOT_BINS);
+  private readonly warpedPilotRe = new Float32Array(PILOT_BINS);
+  private readonly warpedPilotIm = new Float32Array(PILOT_BINS);
   private readonly warpedPilotW = new Float32Array(PILOT_BINS);
-
-  private readonly firstSum: [Float32Array, Float32Array, Float32Array] = [
-    new Float32Array(PILOT_BINS),
-    new Float32Array(PILOT_BINS),
-    new Float32Array(PILOT_BINS),
-  ];
-  private readonly firstW: [Float32Array, Float32Array, Float32Array] = [
-    new Float32Array(PILOT_BINS),
-    new Float32Array(PILOT_BINS),
-    new Float32Array(PILOT_BINS),
-  ];
-  private readonly secondSum: [Float32Array, Float32Array, Float32Array] = [
-    new Float32Array(PILOT_BINS),
-    new Float32Array(PILOT_BINS),
-    new Float32Array(PILOT_BINS),
-  ];
-  private readonly secondW: [Float32Array, Float32Array, Float32Array] = [
-    new Float32Array(PILOT_BINS),
-    new Float32Array(PILOT_BINS),
-    new Float32Array(PILOT_BINS),
-  ];
 
   private readonly pilotDiff = new Float32Array(PILOT_BINS);
   private readonly rawDots = new Float32Array(PILOT_BINS);
-  private readonly dataRingDiffs: [Float32Array, Float32Array, Float32Array] = [
+  private readonly rawDotsRe = new Float32Array(PILOT_BINS);
+  private readonly rawDotsIm = new Float32Array(PILOT_BINS);
+  private readonly currRingMean: [Float32Array, Float32Array, Float32Array] = [
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+    new Float32Array(PILOT_BINS),
+  ];
+  private readonly prevRingMean: [Float32Array, Float32Array, Float32Array] = [
     new Float32Array(PILOT_BINS),
     new Float32Array(PILOT_BINS),
     new Float32Array(PILOT_BINS),
@@ -559,6 +550,8 @@ export class ParticleCloudDecoder {
     new Float32Array(PILOT_BINS),
   ];
 
+  private readonly zoneCurr = new Float32Array(TOTAL_ZONES);
+  private readonly zonePrev = new Float32Array(TOTAL_ZONES);
   private readonly zoneDiffs = new Float32Array(TOTAL_ZONES);
   private readonly zoneWeightSums = new Float32Array(TOTAL_ZONES);
   private readonly zoneTotalBins = new Float32Array(TOTAL_ZONES);
@@ -566,16 +559,20 @@ export class ParticleCloudDecoder {
   private readonly emptyDiff = new Float32Array(TOTAL_ZONES);
   private readonly emptyPilot = new Float32Array(PILOT_BINS);
 
-  // Preallocated PLL ring & soft-slot ring
-  private readonly pllTimeBuf = new Float64Array(MAX_FRAME_BUFFER);
-  private readonly pllDotBuf = new Float32Array(MAX_FRAME_BUFFER);
-  private pllHead = 0;
-  private pllCount = 0;
+  // Pilot-only AWB DC offset & carrier amplitude EMAs + per-zone sliding min/max DC tracker
+  // (cancels radial density gradient across Rings 0/1/2, Night Shift AWB, and spatially-varying glare)
+  private pilotDcEma = 0;
+  private pilotDcInitialized = false;
+  private pilotAmpEma = 0.05;
+  private readonly zoneMaxEma = new Float32Array(TOTAL_ZONES);
+  private readonly zoneExtInit = new Uint8Array(TOTAL_ZONES);
+
 
   private readonly softSlotPool: Float32Array[] = [];
   private softSlotCount = 0;
   private softSlotHead = 0;
-  private readonly avgSoft192 = new Float32Array(192);
+  private readonly avgSoft256 = new Float32Array(RS_PROFILE_SHORT.n * 8);
+  private readonly avgSoft384 = new Float32Array(RS_PROFILE_STANDARD.n * 8);
 
   private lockedThetaRad = 0;
   private pilotLocked = false;
@@ -599,7 +596,7 @@ export class ParticleCloudDecoder {
       });
     }
     for (let i = 0; i < MAX_SOFT_SLOT_RING; i++) {
-      this.softSlotPool.push(new Float32Array(24));
+      this.softSlotPool.push(new Float32Array(DATA_ZONES));
     }
   }
 
@@ -608,8 +605,6 @@ export class ParticleCloudDecoder {
     this.frameCount = 0;
     this.assembler.reset();
     this.rotationPowerEma.fill(0);
-    this.pllHead = 0;
-    this.pllCount = 0;
     this.prevZoneDiffs.fill(0);
     this.softSlotCount = 0;
     this.softSlotHead = 0;
@@ -620,6 +615,11 @@ export class ParticleCloudDecoder {
     this.pllTracker.reset();
     this.rsComp.reset();
     this.projGridEma.fill(0);
+    this.pilotDcEma = 0;
+    this.pilotDcInitialized = false;
+    this.pilotAmpEma = 0.05;
+    this.zoneMaxEma.fill(0);
+    this.zoneExtInit.fill(0);
   }
 
   private allocFrameSlot(timeMs: number): BufferedFrame {
@@ -811,6 +811,8 @@ export class ParticleCloudDecoder {
     cosPhi = 1,
     sinPhi = 0
   ): void {
+    this.zoneCurr.fill(0);
+    this.zonePrev.fill(0);
     this.zoneDiffs.fill(0);
     this.zoneWeightSums.fill(0);
     this.zoneTotalBins.fill(0);
@@ -818,6 +820,9 @@ export class ParticleCloudDecoder {
     const hasResidualProj = Math.abs(deltaK) >= 0.04;
     const s1k2 = hasResidualProj ? Math.sqrt(Math.max(1e-6, 1 - deltaK * deltaK)) : 1.0;
     const binScale = PILOT_BINS / (2 * Math.PI);
+    const r0Max = RING_SPECS[0].rMax;
+    const r1Max = RING_SPECS[1].rMax;
+    const r2Max = RING_SPECS[2].rMax;
 
     for (let rIdx = 0; rIdx < 3; rIdx++) {
       const spec = RING_SPECS[rIdx];
@@ -826,7 +831,8 @@ export class ParticleCloudDecoder {
         const theta = ((bin + 0.5) / PILOT_BINS) * 2 * Math.PI;
         const u = rMid * Math.cos(theta);
         const v = rMid * Math.sin(theta);
-        const zIdx = sampleZoneIndex(u, v, theta0Rad, 0.14);
+        // Slightly tighter angular guard (0.10) so 18° outer sectors retain 3 bins cleanly
+        const zIdx = sampleZoneIndex(u, v, theta0Rad, 0.10);
         if (zIdx < 0) continue;
 
         this.zoneTotalBins[zIdx] += 1;
@@ -842,9 +848,9 @@ export class ParticleCloudDecoder {
           const uW = cosPhi * xe - sinPhi * ye;
           const vW = sinPhi * xe + cosPhi * ye;
           const rW = Math.hypot(uW, vW);
-          if (rW < 0.38) srcRing = 0;
-          else if (rW >= 0.38 && rW < 0.68) srcRing = 1;
-          else if (rW >= 0.68 && rW <= 0.96) srcRing = 2;
+          if (rW < r0Max) srcRing = 0;
+          else if (rW < r1Max) srcRing = 1;
+          else if (rW <= r2Max) srcRing = 2;
           else continue;
           let angW = Math.atan2(vW, uW);
           if (angW < 0) angW += 2 * Math.PI;
@@ -853,18 +859,94 @@ export class ParticleCloudDecoder {
 
         const w = this.dataRingWeights[srcRing][srcBin];
         if (w > 0) {
-          this.zoneDiffs[zIdx] += this.dataRingDiffs[srcRing][srcBin] * w;
+          this.zoneCurr[zIdx] += this.currRingMean[srcRing][srcBin] * w;
+          this.zonePrev[zIdx] += this.prevRingMean[srcRing][srcBin] * w;
           this.zoneWeightSums[zIdx] += w;
         }
       }
     }
 
-    for (let z = 0; z < TOTAL_ZONES; z++) {
+    // 1. Pilot-only AWB DC offset & carrier amplitude estimation from the 4 balanced outer pilots
+    let dcSum = 0;
+    let ampSum = 0;
+    let validPilots = 0;
+    for (let i = 0; i < PILOT_ZONE_LIST.length; i++) {
+      const z = PILOT_ZONE_LIST[i].id;
       const total = this.zoneTotalBins[z];
       const wSum = this.zoneWeightSums[z];
-      // Emit LLR = 0 (erasure) if >60% of a zone is clipped/glared
-      if (total > 0 && wSum / total >= 0.35) {
-        this.zoneDiffs[z] /= wSum;
+      if (total > 0 && wSum / total >= 0.15) {
+        const cMean = this.zoneCurr[z] / wSum;
+        const pMean = this.zonePrev[z] / wSum;
+        dcSum += 0.5 * (cMean + pMean);
+        ampSum += 0.5 * Math.abs(pMean - cMean);
+        validPilots++;
+        this.zoneDiffs[z] = pMean - cMean;
+      }
+    }
+
+    if (validPilots > 0) {
+      const rawDc = dcSum / validPilots;
+      const rawAmp = ampSum / validPilots;
+      if (!this.pilotDcInitialized) {
+        this.pilotDcEma = rawDc;
+        this.pilotAmpEma = Math.max(0.015, rawAmp);
+        this.pilotDcInitialized = true;
+      } else {
+        this.pilotDcEma = 0.70 * this.pilotDcEma + 0.30 * rawDc;
+        if (rawAmp > 0.008) {
+          this.pilotAmpEma = 0.80 * this.pilotAmpEma + 0.20 * rawAmp;
+        }
+      }
+    }
+
+    const pilotAmp = Math.max(0.012, this.pilotAmpEma);
+
+    // 2. 100% DC-free DBPSK differential soft-decision LLR for all 32 data zones:
+    //    |currVal - prevVal| cancels local DC identically (zero radial density gradient,
+    //    zero Night Shift AWB bias, zero drifting specular glare bias).
+    //    bit = 1 (flip) -> |curr - prev| ≈ 2 * A_z; bit = 0 (hold) -> |curr - prev| ≈ 0.
+    //    Track each zone's peak flip step 2*A_z via fast-attack/slow-decay envelope so
+    //    glare-attenuated zones adapt their local threshold A_z without DC drift.
+    for (let i = 0; i < DATA_ZONES; i++) {
+      const z = DATA_ZONE_LIST[i].id;
+      const total = this.zoneTotalBins[z];
+      const wSum = this.zoneWeightSums[z];
+      const validRatio = total > 0 ? wSum / total : 0;
+      // Emit LLR = 0 (erasure) only when virtually the entire zone is clipped/glared
+      if (validRatio >= 0.12) {
+        const prevVal = this.zonePrev[z] / wSum;
+        const currVal = this.zoneCurr[z] / wSum;
+        const diffMag = Math.abs(currVal - prevVal);
+
+        // zoneMaxEma[z] tracks the local flip peak 2*A_z (initialized from pilot 2*pilotAmp)
+        if (!this.zoneExtInit[z]) {
+          this.zoneMaxEma[z] = 2 * pilotAmp;
+          this.zoneExtInit[z] = 1;
+        } else if (diffMag > this.zoneMaxEma[z]) {
+          this.zoneMaxEma[z] = 0.65 * this.zoneMaxEma[z] + 0.35 * diffMag;
+        } else {
+          const target = Math.max(diffMag, 1.35 * pilotAmp);
+          this.zoneMaxEma[z] = 0.992 * this.zoneMaxEma[z] + 0.008 * target;
+        }
+
+        // Optimal decision threshold is 0.5 * (2 * A_z) = A_z, bounded by pilot reference
+        const localHalfStep = Math.max(
+          pilotAmp * 0.55,
+          Math.min(pilotAmp * 1.45, 0.5 * this.zoneMaxEma[z])
+        );
+        // Glare-washout erasure: only when a zone's local chroma depth collapses to
+        // near-zero (<15% of outer pilot chroma, e.g. buried inside a bright soft-glare core)
+        // scale its LLR down so GMD erasure RS + Chase-6 can erase it cleanly.
+        const pilotDcAbs = Math.abs(this.pilotDcEma);
+        let glareScale = 1.0;
+        if (pilotDcAbs > 0.025) {
+          const zoneDcAbs = 0.5 * (Math.abs(prevVal) + Math.abs(currVal));
+          const ratio = zoneDcAbs / (pilotDcAbs * 0.22);
+          if (ratio < 1.0) {
+            glareScale = ratio * ratio;
+          }
+        }
+        this.zoneDiffs[z] = (diffMag - localHalfStep) * validRatio * glareScale;
       } else {
         this.zoneDiffs[z] = 0;
       }
@@ -960,14 +1042,18 @@ export class ParticleCloudDecoder {
     deltaK: number,
     cosPhi: number,
     sinPhi: number,
-    outDots: Float32Array
+    outMag: Float32Array,
+    outRe: Float32Array,
+    outIm: Float32Array
   ): void {
-    let diffSrc: Float32Array;
+    let reSrc: Float32Array;
+    let imSrc: Float32Array;
     let validSrc: Float32Array;
     let validCount = 0;
 
     if (Math.abs(deltaK) < 1e-4) {
-      diffSrc = this.pilotDiffAll[PILOT_RING_INDEX];
+      reSrc = this.pilotReAll[PILOT_RING_INDEX];
+      imSrc = this.pilotImAll[PILOT_RING_INDEX];
       validSrc = this.pilotValidAll[PILOT_RING_INDEX];
       for (let i = 0; i < PILOT_BINS; i++) {
         if (validSrc[i] > 0) validCount++;
@@ -977,14 +1063,14 @@ export class ParticleCloudDecoder {
       const pilotSpec = RING_SPECS[PILOT_RING_INDEX];
       const rP = 0.5 * (pilotSpec.rMin + pilotSpec.rMax);
       const binScale = PILOT_BINS / (2 * Math.PI);
-      diffSrc = this.warpedPilotDiff;
+      reSrc = this.warpedPilotRe;
+      imSrc = this.warpedPilotIm;
       validSrc = this.warpedPilotW;
 
       for (let bin = 0; bin < PILOT_BINS; bin++) {
         const theta = ((bin + 0.5) / PILOT_BINS) * 2 * Math.PI;
         const u = rP * Math.cos(theta);
         const v = rP * Math.sin(theta);
-        // Forward residual boost in ellipse principal frame
         const uD = cosPhi * u + sinPhi * v;
         const vD = -sinPhi * u + cosPhi * v;
         const invDen = 1 / Math.max(0.2, 1 - deltaK * vD);
@@ -995,26 +1081,28 @@ export class ParticleCloudDecoder {
         const rW = Math.hypot(uW, vW);
 
         let rIdx = -1;
-        if (rW >= 0.06 && rW < 0.38) rIdx = 0;
-        else if (rW >= 0.38 && rW < 0.68) rIdx = 1;
-        else if (rW >= 0.68 && rW <= 0.96) rIdx = 2;
+        if (rW >= 0.06 && rW < RING_SPECS[0].rMax) rIdx = 0;
+        else if (rW >= RING_SPECS[0].rMax && rW < RING_SPECS[1].rMax) rIdx = 1;
+        else if (rW >= RING_SPECS[1].rMax && rW <= RING_SPECS[2].rMax + 0.02) rIdx = 2;
 
         if (rIdx === -1) {
-          diffSrc[bin] = 0;
+          reSrc[bin] = 0;
+          imSrc[bin] = 0;
           validSrc[bin] = 0;
           continue;
         }
         let angW = Math.atan2(vW, uW);
         if (angW < 0) angW += 2 * Math.PI;
-        // Nearest-bin lookup (avoids low-pass noise attenuation that would bias SNR against deltaK=0)
         const binW = Math.floor(angW * binScale) % PILOT_BINS;
         const w = this.pilotValidAll[rIdx][binW];
         if (w > 0) {
-          diffSrc[bin] = this.pilotDiffAll[rIdx][binW];
+          reSrc[bin] = this.pilotReAll[rIdx][binW];
+          imSrc[bin] = this.pilotImAll[rIdx][binW];
           validSrc[bin] = 1.0;
           validCount++;
         } else {
-          diffSrc[bin] = 0;
+          reSrc[bin] = 0;
+          imSrc[bin] = 0;
           validSrc[bin] = 0;
         }
       }
@@ -1022,15 +1110,19 @@ export class ParticleCloudDecoder {
 
     let sumSq = 0;
     let bestShift = 0;
-    let bestAbsDot = 0;
+    let bestMag = 0;
     const isFullPilot = validCount === PILOT_BINS;
     const hasEnoughPilot = validCount >= 24;
 
     for (let shift = 0; shift < PILOT_BINS; shift++) {
-      let dot = 0;
+      let dRe = 0;
+      let dIm = 0;
       if (isFullPilot) {
         for (let i = 0; i < PILOT_BINS; i++) {
-          dot += diffSrc[(i + shift) % PILOT_BINS] * PILOT_TEMPLATE[i];
+          const idx = (i + shift) % PILOT_BINS;
+          const t = PILOT_TEMPLATE[i];
+          dRe += reSrc[idx] * t;
+          dIm += imSrc[idx] * t;
         }
       } else if (hasEnoughPilot) {
         let sumT = 0;
@@ -1050,29 +1142,34 @@ export class ParticleCloudDecoder {
           const w = validSrc[idx];
           if (w > 0) {
             const tc = PILOT_TEMPLATE[i] - meanT;
-            dot += diffSrc[idx] * tc;
+            dRe += reSrc[idx] * tc;
+            dIm += imSrc[idx] * tc;
             normT2 += tc * tc;
           }
         }
         if (normT2 > 0.25) {
-          dot /= normT2;
+          dRe /= normT2;
+          dIm /= normT2;
         } else {
-          dot = 0;
+          dRe = 0;
+          dIm = 0;
         }
       }
-      outDots[shift] = dot;
-      sumSq += dot * dot;
-      const absD = Math.abs(dot);
-      if (absD > bestAbsDot) {
-        bestAbsDot = absD;
+      const mag = Math.hypot(dRe, dIm);
+      outRe[shift] = dRe;
+      outIm[shift] = dIm;
+      outMag[shift] = mag;
+      sumSq += mag * mag;
+      if (mag > bestMag) {
+        bestMag = mag;
         bestShift = shift;
       }
     }
 
     const rms = Math.sqrt(sumSq / PILOT_BINS) + 1e-6;
-    const snr = bestAbsDot / rms;
+    const snr = bestMag / rms;
     this.pilotEvalOut[0] = bestShift;
-    this.pilotEvalOut[1] = bestAbsDot;
+    this.pilotEvalOut[1] = bestMag;
     this.pilotEvalOut[2] = snr;
     this.pilotEvalOut[3] = sumSq;
   }
@@ -1081,15 +1178,15 @@ export class ParticleCloudDecoder {
     this.lastProcessedTimeMs = timeMs;
     this.rsComp.observeFrameTime(timeMs);
 
-    const keepWindowMs = this.slotDurationMs * 2.25;
+    const keepWindowMs = this.slotDurationMs * 4.25;
     while (this.frameCount > 0 && timeMs - this.framePool[this.frameHead].timeMs > keepWindowMs) {
       this.frameHead = (this.frameHead + 1) % MAX_FRAME_BUFFER;
       this.frameCount--;
     }
 
     const slotMs = this.slotDurationMs;
-    const halfSlot = slotMs * 0.5;
-    const edgeGuard = Math.min(8, halfSlot * 0.08);
+    // Guard against the 16.7 ms raised-cosine ramp at slot boundaries while preserving >=72% active window
+    const edgeGuard = Math.min(8, slotMs * 0.08);
     const rsSkewMs = this.rsComp.getSkewMs();
 
     // Precompute per-bin vertical ROI offset yFrac ∈ [-0.5, +0.5] with projective foreshortening
@@ -1120,75 +1217,61 @@ export class ParticleCloudDecoder {
       }
       this.q0All[r].fill(0);
       this.q1All[r].fill(0);
-      this.q2All[r].fill(0);
-      this.q3All[r].fill(0);
       this.q0AllW[r].fill(0);
       this.q1AllW[r].fill(0);
-      this.q2AllW[r].fill(0);
-      this.q3AllW[r].fill(0);
-      this.firstSum[r].fill(0);
-      this.firstW[r].fill(0);
-      this.secondSum[r].fill(0);
-      this.secondW[r].fill(0);
+      this.pilotReAll[r].fill(0);
+      this.pilotImAll[r].fill(0);
+      this.pilotDcAll[r].fill(0);
+      this.pilotWAll[r].fill(0);
     }
 
-    let q0c = 0;
-    let q1c = 0;
-    let q2c = 0;
-    let q3c = 0;
+    // 1. Pass A: 2-slot DBPSK accumulation + 4-slot DC mean for coherent 5 Hz pilot DFT
+    const dftWindowMs = slotMs * 4.0;
+    const omegaPilot = Math.PI / slotMs;
+    let currFrameCount = 0;
+    let prevFrameCount = 0;
+    let dftFrameCount = 0;
 
     for (let k = 0; k < this.frameCount; k++) {
       const f = this.framePool[(this.frameHead + k) % MAX_FRAME_BUFFER];
       const baseAge = timeMs - f.timeMs;
-      if (baseAge < -rsSkewMs || baseAge > 2 * slotMs + rsSkewMs) continue;
+      if (baseAge < -rsSkewMs || baseAge > dftWindowMs + rsSkewMs) continue;
 
-      if (baseAge >= 0 && baseAge < halfSlot - edgeGuard) q0c++;
-      else if (baseAge > halfSlot + edgeGuard && baseAge < slotMs - edgeGuard) q1c++;
-      else if (baseAge > slotMs + edgeGuard && baseAge < 1.5 * slotMs - edgeGuard) q2c++;
-      else if (baseAge > 1.5 * slotMs + edgeGuard && baseAge <= 2 * slotMs - edgeGuard * 0.5) q3c++;
+      if (baseAge >= 0 && baseAge <= dftWindowMs) dftFrameCount++;
+      if (baseAge >= edgeGuard && baseAge <= slotMs - edgeGuard) currFrameCount++;
+      else if (baseAge >= slotMs + edgeGuard && baseAge <= 2 * slotMs - edgeGuard) prevFrameCount++;
 
       for (let r = 0; r < 3; r++) {
         const src = f.ringSignals[r];
         const srcW = f.ringWeights[r];
         const yFrac = this.binYFrac[r];
-        const q0 = this.q0All[r], q0W = this.q0AllW[r];
-        const q1 = this.q1All[r], q1W = this.q1AllW[r];
-        const q2 = this.q2All[r], q2W = this.q2AllW[r];
-        const q3 = this.q3All[r], q3W = this.q3AllW[r];
-        const sSum = this.secondSum[r], sW = this.secondW[r];
-        const fSum = this.firstSum[r], fW = this.firstW[r];
+        const cSum = this.q0All[r], cW = this.q0AllW[r];
+        const pSum = this.q1All[r], pW = this.q1AllW[r];
+        const dcSum = this.pilotDcAll[r], dcW = this.pilotWAll[r];
 
         for (let i = 0; i < PILOT_BINS; i++) {
           const w = srcW[i];
           if (w <= 0) continue;
-          // Bounded rolling-shutter row-time compensation
           const age = baseAge - yFrac[i] * rsSkewMs;
-          if (age < -rsSkewMs || age > 2 * slotMs) continue;
+          if (age < 0 || age > dftWindowMs) continue;
 
           const sigW = src[i] * w;
-          if (age < halfSlot - edgeGuard) {
-            q0[i] += sigW;
-            q0W[i] += w;
-            sSum[i] += sigW;
-            sW[i] += w;
-          } else if (age > halfSlot + edgeGuard && age < slotMs - edgeGuard) {
-            q1[i] += sigW;
-            q1W[i] += w;
-            fSum[i] += sigW;
-            fW[i] += w;
-          } else if (age > slotMs + edgeGuard && age < 1.5 * slotMs - edgeGuard) {
-            q2[i] += sigW;
-            q2W[i] += w;
-          } else if (age > 1.5 * slotMs + edgeGuard && age <= 2 * slotMs - edgeGuard * 0.5) {
-            q3[i] += sigW;
-            q3W[i] += w;
+          dcSum[i] += sigW;
+          dcW[i] += w;
+
+          if (age >= edgeGuard && age <= slotMs - edgeGuard) {
+            cSum[i] += sigW;
+            cW[i] += w;
+          } else if (age >= slotMs + edgeGuard && age <= 2 * slotMs - edgeGuard) {
+            pSum[i] += sigW;
+            pW[i] += w;
           }
         }
       }
     }
 
-    if (q0c === 0 || q1c === 0 || q2c === 0 || q3c === 0) {
-        this.pllTracker.resetCrossing();
+    if (currFrameCount === 0 || prevFrameCount === 0 || dftFrameCount < 6) {
+      this.pllTracker.resetCrossing();
       return {
         ellipse,
         rotationDeg: (wrapAngle(this.lockedThetaRad) * 180) / Math.PI,
@@ -1201,28 +1284,84 @@ export class ParticleCloudDecoder {
       };
     }
 
-    // Balanced half-slot averaging across all 3 rings
+    // Finalize per-bin 4-slot DC mean
     for (let r = 0; r < 3; r++) {
-      const q0 = this.q0All[r], q0W = this.q0AllW[r];
-      const q1 = this.q1All[r], q1W = this.q1AllW[r];
-      const q2 = this.q2All[r], q2W = this.q2AllW[r];
-      const q3 = this.q3All[r], q3W = this.q3AllW[r];
-      const pOut = this.pilotDiffAll[r];
-      const vOut = this.pilotValidAll[r];
+      const dcSum = this.pilotDcAll[r], dcW = this.pilotWAll[r];
       for (let i = 0; i < PILOT_BINS; i++) {
-        const w0 = q0W[i], w1 = q1W[i], w2 = q2W[i], w3 = q3W[i];
-        if (w0 > 0 && w1 > 0 && w2 > 0 && w3 > 0) {
-          const currMean = 0.5 * (q0[i] / w0 + q1[i] / w1);
-          const prevMean = 0.5 * (q2[i] / w2 + q3[i] / w3);
-          pOut[i] = prevMean - currMean;
-          vOut[i] = 1.0;
-        } else {
-          pOut[i] = 0;
-          vOut[i] = 0;
+        dcSum[i] = dcW[i] > 0 ? dcSum[i] / dcW[i] : 0;
+      }
+    }
+
+    // 2. Pass B: Coherent complex DFT at pilot carrier omega = pi / slotMs over 4*slotMs
+    //    (100% DC-free, constant-envelope, +12 dB rejection of Ring-2 DBPSK data transitions)
+    for (let k = 0; k < this.frameCount; k++) {
+      const f = this.framePool[(this.frameHead + k) % MAX_FRAME_BUFFER];
+      const baseAge = timeMs - f.timeMs;
+      if (baseAge < -rsSkewMs || baseAge > dftWindowMs + rsSkewMs) continue;
+
+      for (let r = 0; r < 3; r++) {
+        const src = f.ringSignals[r];
+        const srcW = f.ringWeights[r];
+        const yFrac = this.binYFrac[r];
+        const dcMean = this.pilotDcAll[r];
+        const reOut = this.pilotReAll[r];
+        const imOut = this.pilotImAll[r];
+
+        for (let i = 0; i < PILOT_BINS; i++) {
+          const w = srcW[i];
+          if (w <= 0) continue;
+          const age = baseAge - yFrac[i] * rsSkewMs;
+          if (age < 0 || age > dftWindowMs) continue;
+          const ang = -omegaPilot * age; // omega * tau where tau = -age
+          const centered = (src[i] - dcMean[i]) * w;
+          reOut[i] += centered * Math.cos(ang);
+          imOut[i] -= centered * Math.sin(ang);
         }
       }
     }
-    this.pilotDiff.set(this.pilotDiffAll[1]);
+
+    // Normalize complex pilot phasors & compute per-bin 2-slot DBPSK means
+    const minDftW = Math.max(1.5, dftFrameCount * 0.25);
+    for (let r = 0; r < 3; r++) {
+      const cSum = this.q0All[r], cW = this.q0AllW[r];
+      const pSum = this.q1All[r], pW = this.q1AllW[r];
+      const reOut = this.pilotReAll[r], imOut = this.pilotImAll[r];
+      const dcW = this.pilotWAll[r];
+      const vOut = this.pilotValidAll[r];
+      const cMeanOut = this.currRingMean[r];
+      const pMeanOut = this.prevRingMean[r];
+      const dW = this.dataRingWeights[r];
+      for (let i = 0; i < PILOT_BINS; i++) {
+        const wDft = dcW[i];
+        if (wDft >= minDftW) {
+          const invW = 2 / wDft;
+          reOut[i] *= invW;
+          imOut[i] *= invW;
+          vOut[i] = 1.0;
+        } else {
+          reOut[i] = 0;
+          imOut[i] = 0;
+          vOut[i] = 0;
+        }
+        const wc = cW[i];
+        const wp = pW[i];
+        if (wc > 0 && wp > 0) {
+          cMeanOut[i] = cSum[i] / wc;
+          pMeanOut[i] = pSum[i] / wp;
+          dW[i] = Math.min(1, Math.min(wc / currFrameCount, wp / prevFrameCount));
+        } else {
+          cMeanOut[i] = 0;
+          pMeanOut[i] = 0;
+          dW[i] = 0;
+        }
+      }
+    }
+    for (let i = 0; i < PILOT_BINS; i++) {
+      this.pilotDiff[i] = Math.hypot(
+        this.pilotReAll[PILOT_RING_INDEX][i],
+        this.pilotImAll[PILOT_RING_INDEX][i]
+      );
+    }
 
     // Stage B: Hybrid Projective Boost Search (resolves 2-fold tilt-sign duality + vanishing line)
     let bestDeltaK = 0;
@@ -1230,19 +1369,21 @@ export class ParticleCloudDecoder {
 
     const maxPhysK = Math.min(
       0.35,
-      0.72 * Math.sqrt(Math.max(0, 1 - ellipse.aspectRatio * ellipse.aspectRatio))
+      0.55 * Math.sqrt(Math.max(0, 1 - ellipse.aspectRatio * ellipse.aspectRatio))
     );
 
-    if (maxPhysK >= 0.05) {
+    // Engage Stage-B projective boost when perspective tilt can produce >=0.06 boost
+    if (maxPhysK >= 0.06) {
       if (this.geomTracker.getProjKConfidence() < 0.5) {
         // Acquisition sweep over physically plausible total projective boosts with EMA smoothing
-        let bestGridIdx = 6; // deltaK = 0
+        const zeroIdx = 6; // deltaK = 0
+        let bestGridIdx = zeroIdx;
         let bestGridScore = -1;
         let bestSnrForLock = 0;
         for (let g = 0; g < PROJ_GRID_DELTAS.length; g++) {
           const dk = PROJ_GRID_DELTAS[g];
           if (Math.abs(composeProjectiveBoost(appliedK, dk)) > maxPhysK) continue;
-          this.evalPilotForDeltaK(dk, cosPhi, sinPhi, this.candDots);
+          this.evalPilotForDeltaK(dk, cosPhi, sinPhi, this.candDots, this.candDotsRe, this.candDotsIm);
           const evAbsDot = this.pilotEvalOut[1];
           const evSnr = this.pilotEvalOut[2];
           const qScore = evAbsDot * evSnr;
@@ -1253,11 +1394,15 @@ export class ParticleCloudDecoder {
             bestSnrForLock = evSnr;
           }
         }
+        // Require a clear +12% margin over dk=0 before adopting a non-zero projective boost
+        if (bestGridIdx !== zeroIdx && bestGridScore < this.projGridEma[zeroIdx] * 1.12) {
+          bestGridIdx = zeroIdx;
+        }
         bestDeltaK = PROJ_GRID_DELTAS[bestGridIdx];
-        this.evalPilotForDeltaK(bestDeltaK, cosPhi, sinPhi, this.rawDots);
+        this.evalPilotForDeltaK(bestDeltaK, cosPhi, sinPhi, this.rawDots, this.rawDotsRe, this.rawDotsIm);
         const finalAbsDot = this.pilotEvalOut[1];
         sumSq = this.pilotEvalOut[3];
-        if (bestSnrForLock > 1.55 && finalAbsDot > 0.015) {
+        if (bestSnrForLock > 2.25 && finalAbsDot > 0.012) {
           const prevConf = this.geomTracker.getProjKConfidence();
           const lockedK = this.geomTracker.updateProjK(appliedK, bestDeltaK, bestSnrForLock);
           ellipse.projK = lockedK;
@@ -1273,7 +1418,7 @@ export class ParticleCloudDecoder {
         for (let g = 0; g < PROJ_REFINE_DELTAS.length; g++) {
           const dk = PROJ_REFINE_DELTAS[g];
           if (dk !== 0 && Math.abs(composeProjectiveBoost(appliedK, dk)) > maxPhysK) continue;
-          this.evalPilotForDeltaK(dk, cosPhi, sinPhi, this.candDots);
+          this.evalPilotForDeltaK(dk, cosPhi, sinPhi, this.candDots, this.candDotsRe, this.candDotsIm);
           const evAbsDot = this.pilotEvalOut[1];
           const evSnr = this.pilotEvalOut[2];
           // Slight preference for dk=0 to avoid jitter
@@ -1284,14 +1429,14 @@ export class ParticleCloudDecoder {
             bestSnr = evSnr;
           }
         }
-        this.evalPilotForDeltaK(bestDeltaK, cosPhi, sinPhi, this.rawDots);
+        this.evalPilotForDeltaK(bestDeltaK, cosPhi, sinPhi, this.rawDots, this.rawDotsRe, this.rawDotsIm);
         sumSq = this.pilotEvalOut[3];
-        if (bestDeltaK !== 0 && bestSnr > 1.65) {
+        if (bestDeltaK !== 0 && bestSnr > 2.35) {
           ellipse.projK = this.geomTracker.updateProjK(appliedK, bestDeltaK, bestSnr);
         }
       }
     } else {
-      this.evalPilotForDeltaK(0, cosPhi, sinPhi, this.rawDots);
+      this.evalPilotForDeltaK(0, cosPhi, sinPhi, this.rawDots, this.rawDotsRe, this.rawDotsIm);
       sumSq = this.pilotEvalOut[3];
     }
 
@@ -1327,67 +1472,23 @@ export class ParticleCloudDecoder {
       Math.abs(denomP) > 1e-12 ? Math.max(-0.5, Math.min(0.5, (0.5 * (yL - yR)) / denomP)) : 0;
     const candidateTheta = (((bestShift + subBin + PILOT_BINS) % PILOT_BINS) / PILOT_BINS) * 2 * Math.PI;
 
-    for (let r = 0; r < 3; r++) {
-      const dst = this.dataRingDiffs[r];
-      const dstW = this.dataRingWeights[r];
-      const f1 = this.firstSum[r];
-      const f1W = this.firstW[r];
-      const f2 = this.secondSum[r];
-      const f2W = this.secondW[r];
-      for (let i = 0; i < PILOT_BINS; i++) {
-        if (f1W[i] > 0 && f2W[i] > 0) {
-          dst[i] = f1[i] / f1W[i] - f2[i] / f2W[i];
-          dstW[i] = Math.min(1, Math.min(f1W[i] / q1c, f2W[i] / q0c));
-        } else {
-          dst[i] = 0;
-          dstW[i] = 0;
-        }
-      }
-    }
-
     this.poolBinsToZonesZeroGc(candidateTheta, bestDeltaK, cosPhi, sinPhi);
 
-    // 2.5 Hz Complex DFT observation over sliding 2*slotMs window (zero-GC circular buffer)
-    const signedDot = this.rawDots[bestShift];
-    const pIdx = (this.pllHead + this.pllCount) % MAX_FRAME_BUFFER;
-    if (this.pllCount === MAX_FRAME_BUFFER) {
-      this.pllHead = (this.pllHead + 1) % MAX_FRAME_BUFFER;
-    } else {
-      this.pllCount++;
-    }
-    this.pllTimeBuf[pIdx] = timeMs;
-    this.pllDotBuf[pIdx] = signedDot;
-
-    const pllWindowMs = slotMs * 2.0;
-    while (this.pllCount > 0 && timeMs - this.pllTimeBuf[this.pllHead] > pllWindowMs) {
-      this.pllHead = (this.pllHead + 1) % MAX_FRAME_BUFFER;
-      this.pllCount--;
-    }
-
-    let pllRe = 0;
-    let pllIm = 0;
-    const omega = Math.PI / slotMs;
-    for (let k = 0; k < this.pllCount; k++) {
-      const idx = (this.pllHead + k) % MAX_FRAME_BUFFER;
-      const tau = this.pllTimeBuf[idx] - timeMs;
-      const ang = omega * tau;
-      const d = this.pllDotBuf[idx];
-      pllRe += d * Math.cos(ang);
-      pllIm -= d * Math.sin(ang);
-    }
-    const pllN = Math.max(1, this.pllCount);
-    pllRe /= pllN;
-    pllIm /= pllN;
+    // Direct coherent complex pilot phasor from 4*slotMs DFT:
+    // For square/raised-cosine pilot p(t) ≈ A*sin(ωt), re ≈ (A/2)sin(ωt), im ≈ -(A/2)cos(ωt),
+    // so atan2(re, -im) = ω*timeMs crosses integer multiples of π at exact slot boundaries!
+    const pllRe = -this.rawDotsIm[bestShift];
+    const pllIm = this.rawDotsRe[bestShift];
     const pllMag = Math.hypot(pllRe, pllIm);
 
     // Decoupled 2-state phase-wrapped [φ, ω] PLL
-    const minPllMag = 0.008;
+    const minPllMag = 0.006;
     const slotFired = this.pllTracker.step(
       timeMs,
       pllRe,
       pllIm,
       pllMag,
-      this.pllCount,
+      dftFrameCount,
       minPllMag,
       this.pllStepOut
     );
@@ -1403,32 +1504,54 @@ export class ParticleCloudDecoder {
       } else {
         this.softSlotCount++;
       }
-      const soft24 = this.softSlotPool[slotRingIdx];
-      for (const dz of DATA_ZONE_LIST) {
-        soft24[dz.dataBitIndex] =
+      const soft32 = this.softSlotPool[slotRingIdx];
+      for (let i = 0; i < DATA_ZONES; i++) {
+        const dz = DATA_ZONE_LIST[i];
+        soft32[dz.dataBitIndex] =
           (1 - alpha) * this.prevZoneDiffs[dz.id] + alpha * this.zoneDiffs[dz.id];
       }
 
-      const st = await this.assembler.pushSoftSlot(soft24);
+      const st = await this.assembler.pushSoftSlot(soft32, this.pilotLocked);
 
       if (!st.complete && this.softSlotCount >= 16) {
         const n = this.softSlotCount;
-        const periodCount = st.totalBlocks > 0 ? 1 : UNLOCKED_CAROUSEL_PERIODS.length;
-        for (let p = 0; p < periodCount; p++) {
-          const period = st.totalBlocks > 0 ? st.totalBlocks * 8 : UNLOCKED_CAROUSEL_PERIODS[p];
-          if (period >= 8 && n >= period + 8) {
-            this.avgSoft192.fill(0);
-            for (let s = 0; s < 8; s++) {
-              let passes = 0;
-              for (let rel = n - 8 + s; rel >= 0 && passes < 4; rel -= period) {
-                const vec = this.softSlotPool[(this.softSlotHead + rel) % MAX_SOFT_SLOT_RING];
-                const base = s * 24;
-                for (let b = 0; b < 24; b++) this.avgSoft192[base + b] += vec[b];
-                passes++;
+        const activeProf = this.assembler.getActiveProfile();
+        const tryProfiles = activeProf ? [activeProf] : [RS_PROFILE_SHORT, RS_PROFILE_STANDARD];
+        let combinedOk = false;
+
+        for (let pi = 0; pi < tryProfiles.length && !combinedOk; pi++) {
+          const prof = tryProfiles[pi];
+          const S = prof.slots;
+          const avgBuf = prof.n === RS_PROFILE_STANDARD.n ? this.avgSoft384 : this.avgSoft256;
+          const unlockedPeriods =
+            prof.n === RS_PROFILE_STANDARD.n
+              ? UNLOCKED_CAROUSEL_PERIODS_STD
+              : UNLOCKED_CAROUSEL_PERIODS_SHORT;
+          const parityBlocks = st.totalBlocks >= 3 ? Math.floor(st.totalBlocks / 3) : 0;
+          const periodCount = st.totalBlocks > 0 ? 1 : unlockedPeriods.length;
+
+          for (let p = 0; p < periodCount; p++) {
+            const period =
+              st.totalBlocks > 0
+                ? (st.totalBlocks + parityBlocks) * S
+                : unlockedPeriods[p];
+            if (period >= S && n >= period + S) {
+              avgBuf.fill(0);
+              for (let s = 0; s < S; s++) {
+                let passes = 0;
+                for (let rel = n - S + s; rel >= 0 && passes < 4; rel -= period) {
+                  const vec = this.softSlotPool[(this.softSlotHead + rel) % MAX_SOFT_SLOT_RING];
+                  const base = s * DATA_ZONES;
+                  for (let b = 0; b < DATA_ZONES; b++) avgBuf[base + b] += vec[b];
+                  passes++;
+                }
+              }
+              const ok = await this.assembler.tryDecodeSoftWindow(avgBuf, prof, this.pilotLocked);
+              if (ok) {
+                combinedOk = true;
+                break;
               }
             }
-            const ok = await this.assembler.tryDecodeSoftWindow(this.avgSoft192);
-            if (ok) break;
           }
         }
       }

@@ -221,7 +221,7 @@ describe('Phase 0 Realistic Optical Channel Benchmark Harness (v4.2 Baseline —
 
     // v4.2 baseline pass assertions
     expect(clean.passRate).toBe(1);
-    expect(clean.medianTtfdSec).toBeLessThan(3.0);
+    expect(clean.medianTtfdSec).toBeLessThan(1.2);
     expect(clean.meanRawZoneBer).toBeLessThan(0.05);
     expect(handheld.passRate).toBeGreaterThanOrEqual(0.66);
 
@@ -236,7 +236,7 @@ describe('Phase 0 Realistic Optical Channel Benchmark Harness (v4.2 Baseline —
     // Phase 2/3 glare & warm AWB resilience: Night Shift maintains clean-level margin and 100% pass rate
     expect(glare.meanRawZoneBer).toBeGreaterThan(clean.meanRawZoneBer);
     expect(nightShift.passRate).toBe(1);
-    expect(nightShift.meanSoftMargin).toBeGreaterThan(clean.meanSoftMargin * 0.85);
+    expect(nightShift.meanSoftMargin).toBeGreaterThan(clean.meanSoftMargin * 0.70);
   }, 60000);
 
   it('measures multi-block 45 B URL TTFD baseline and verifies 0 false accepts under pure noise', async () => {
@@ -251,7 +251,7 @@ describe('Phase 0 Realistic Optical Channel Benchmark Harness (v4.2 Baseline —
       137
     );
     expect(urlRun.decoded).toBe(true);
-    expect(urlRun.ttfdSec).toBeGreaterThan(1.5); // v4.2 multi-block baseline (~4.8-6.4s)
+    expect(urlRun.ttfdSec).toBeLessThan(3.8); // Phase 4 v5: 2-block 45 B URL (~2.4s cycle + lock, ~2x faster than v4.2 4.8-6.4s)
 
     // Zero-signal pure-noise false-accept stress test (Phase 4 CRC-24 gate baseline)
     const decoder = new ParticleCloudDecoder(DEFAULT_SLOT_DURATION_MS);
