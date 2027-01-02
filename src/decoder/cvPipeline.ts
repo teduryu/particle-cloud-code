@@ -611,6 +611,8 @@ export class ParticleCloudDecoder {
   ];
   private readonly zoneMaxEma = new Float32Array(TOTAL_ZONES);
   private readonly zoneExtInit = new Uint8Array(TOTAL_ZONES);
+  private readonly ringAmpEma = new Float32Array(3);
+  private readonly ringAmpInit = new Uint8Array(3);
   private readonly zoneDcEma = new Float32Array(TOTAL_ZONES);
   private readonly zoneDcFlipCount = new Uint8Array(TOTAL_ZONES);
   private readonly dataDiffMag = new Float32Array(DATA_ZONES);
@@ -686,6 +688,7 @@ export class ParticleCloudDecoder {
     this.pilotAmpEma = 0.05;
     this.zoneMaxEma.fill(0);
     this.zoneExtInit.fill(0);
+    this.ringAmpInit.fill(0);
     this.zoneDcEma.fill(0);
     this.zoneDcFlipCount.fill(0);
   }
@@ -881,6 +884,40 @@ export class ParticleCloudDecoder {
     }
   }
 
+  private computeOtsu1D(buf: Float32Array, count: number, refAmp: number): number {
+    if (count < 8) return -1;
+    insertionSortInPlace(buf, count);
+    let totalSum = 0;
+    for (let k = 0; k < count; k++) totalSum += buf[k];
+
+    let bestVar = -1;
+    let bestK = -1;
+    let bestMeanLo = 0;
+    let bestMeanHi = 0;
+    let sumLo = 0;
+    const minClass = 2;
+    for (let k = 0; k < count - minClass; k++) {
+      sumLo += buf[k];
+      const nLo = k + 1;
+      if (nLo < minClass) continue;
+      const nHi = count - nLo;
+      const meanLo = sumLo / nLo;
+      const meanHi = (totalSum - sumLo) / nHi;
+      const diff = meanHi - meanLo;
+      const betweenVar = nLo * nHi * diff * diff;
+      if (betweenVar > bestVar) {
+        bestVar = betweenVar;
+        bestK = k;
+        bestMeanLo = meanLo;
+        bestMeanHi = meanHi;
+      }
+    }
+    if (bestK >= 0 && bestMeanHi > refAmp * 0.35 && bestMeanHi > bestMeanLo * 1.55) {
+      return 0.5 * (bestMeanLo + bestMeanHi);
+    }
+    return -1;
+  }
+
   private poolBinsToZonesZeroGc(
     theta0Rad: number,
     deltaK = 0,
@@ -989,9 +1026,17 @@ export class ParticleCloudDecoder {
     //    Pass 1: collect per-zone diffMag, validRatio, glareScale, and build a robust 2-class
     //    slot midpoint so real-camera 4:2:0 / PSF attenuation never collapses bit=1 flips into 0s.
     const pilotDcAbs = Math.abs(activePilotDc);
-    let validDataCount = 0;
+    const refAmp0 = this.ringAmpInit[0] ? Math.max(0.004, this.ringAmpEma[0]) : pilotAmp;
+    const refAmp1 = this.ringAmpInit[1] ? Math.max(0.004, this.ringAmpEma[1]) : pilotAmp;
+    const refAmp2 = this.ringAmpInit[2] ? Math.max(0.004, this.ringAmpEma[2]) : pilotAmp;
+
+    let validR01Count = 0;
+    let validR2Count = 0;
     for (let i = 0; i < DATA_ZONES; i++) {
-      const z = DATA_ZONE_LIST[i].id;
+      const dz = DATA_ZONE_LIST[i];
+      const z = dz.id;
+      const r = dz.ring;
+      const refAmp = r === 0 ? refAmp0 : r === 1 ? refAmp1 : refAmp2;
       const total = this.zoneTotalBins[z];
       const wSum = this.zoneWeightSums[z];
       const validRatio = total > 0 ? wSum / total : 0;
@@ -1006,7 +1051,7 @@ export class ParticleCloudDecoder {
         this.dataPairMid[i] = pairMid;
 
         const dcZ = this.zoneExtInit[z] ? this.zoneDcEma[z] : pairMid;
-        const zoneAmp = this.zoneExtInit[z] ? Math.max(0.5 * pilotAmp, 0.5 * this.zoneMaxEma[z]) : pilotAmp;
+        const zoneAmp = this.zoneExtInit[z] ? Math.max(0.45 * refAmp, 0.5 * this.zoneMaxEma[z]) : refAmp;
         const ampScale = Math.max(zoneAmp, 0.004);
         const rawCoh = -((currVal - dcZ) * (prevVal - dcZ)) / ampScale;
         const cap = 2.5 * ampScale;
@@ -1026,7 +1071,11 @@ export class ParticleCloudDecoder {
         this.dataGlareScale[i] = glareScale;
 
         if (glareScale >= 0.25) {
-          this.sortScratch[validDataCount++] = diffMag;
+          if (r === 2) {
+            this.devScratch[validR2Count++] = diffMag;
+          } else {
+            this.sortScratch[validR01Count++] = diffMag;
+          }
         }
       } else {
         this.dataDiffMag[i] = 0;
@@ -1034,41 +1083,10 @@ export class ParticleCloudDecoder {
       }
     }
 
-    // Exact 1-D Otsu 2-class threshold across valid data zones (handles unbalanced 0/1 slots cleanly, Zero-GC)
-    let useOtsu = false;
-    let otsuMid = pilotAmp;
-    if (validDataCount >= 14) {
-      insertionSortInPlace(this.sortScratch, validDataCount);
-      let totalSum = 0;
-      for (let k = 0; k < validDataCount; k++) totalSum += this.sortScratch[k];
-
-      let bestVar = -1;
-      let bestK = -1;
-      let bestMeanLo = 0;
-      let bestMeanHi = 0;
-      let sumLo = 0;
-      const minClass = 3;
-      for (let k = 0; k < validDataCount - minClass; k++) {
-        sumLo += this.sortScratch[k];
-        const nLo = k + 1;
-        if (nLo < minClass) continue;
-        const nHi = validDataCount - nLo;
-        const meanLo = sumLo / nLo;
-        const meanHi = (totalSum - sumLo) / nHi;
-        const diff = meanHi - meanLo;
-        const betweenVar = nLo * nHi * diff * diff;
-        if (betweenVar > bestVar) {
-          bestVar = betweenVar;
-          bestK = k;
-          bestMeanLo = meanLo;
-          bestMeanHi = meanHi;
-        }
-      }
-      if (bestK >= 0 && bestMeanHi > pilotAmp * 0.40 && bestMeanHi > bestMeanLo * 1.60) {
-        otsuMid = 0.5 * (bestMeanLo + bestMeanHi);
-        useOtsu = true;
-      }
-    }
+    // Separate per-band 1-D Otsu thresholds: inner+mid (R0+R1: 16 zones) vs outer (R2: 16 zones).
+    // Prevents higher-amplitude R0/R1 sand density from pulling Ring-2's threshold too high and biasing R2 toward 0.
+    const otsuMidR01 = this.computeOtsu1D(this.sortScratch, validR01Count, 0.5 * (refAmp0 + refAmp1));
+    const otsuMidR2 = this.computeOtsu1D(this.devScratch, validR2Count, refAmp2);
 
     let onesCount = 0;
     let activeCount = 0;
@@ -1092,11 +1110,13 @@ export class ParticleCloudDecoder {
       if (validRatio >= 0.12) {
         const diffMag = this.dataDiffMag[i];
         const glareScale = this.dataGlareScale[i];
-        const emaHalf = this.zoneExtInit[z] ? 0.5 * this.zoneMaxEma[z] : 0.875 * pilotAmp;
-        const rawHalf = useOtsu ? 0.45 * otsuMid + 0.55 * emaHalf : emaHalf;
+        const refAmp = r === 0 ? refAmp0 : r === 1 ? refAmp1 : refAmp2;
+        const bandOtsu = r === 2 ? otsuMidR2 : otsuMidR01;
+        const emaHalf = this.zoneExtInit[z] ? 0.5 * this.zoneMaxEma[z] : 0.85 * refAmp;
+        const rawHalf = bandOtsu > 0 ? 0.50 * bandOtsu + 0.50 * emaHalf : emaHalf;
         const localHalfStep = Math.max(
-          pilotAmp * 0.30,
-          Math.min(pilotAmp * 2.40, rawHalf)
+          refAmp * 0.28,
+          Math.min(refAmp * 2.40, rawHalf)
         );
         const envLlr = diffMag - localHalfStep;
         const rawLlr =
@@ -1154,6 +1174,7 @@ export class ParticleCloudDecoder {
       this.projGridEma.fill(0);
       this.pilotDcInitialized = false;
       this.zoneExtInit.fill(0);
+    this.ringAmpInit.fill(0);
       this.zoneDcFlipCount.fill(0);
     }
   }
@@ -1424,6 +1445,7 @@ export class ParticleCloudDecoder {
       this.projGridEma.fill(0);
       this.pilotDcInitialized = false;
       this.zoneExtInit.fill(0);
+    this.ringAmpInit.fill(0);
       this.zoneDcFlipCount.fill(0);
       this.lockAcquireStreak = 0;
       this.pllTracker.resetCrossing();
@@ -1767,6 +1789,7 @@ export class ParticleCloudDecoder {
           this.rotDisagreeStreak = 0;
           // Zones have rotated onto new physical sectors; clear per-zone DC/envelope history
           this.zoneExtInit.fill(0);
+    this.ringAmpInit.fill(0);
           this.zoneDcFlipCount.fill(0);
         } else {
           activeTheta = this.lockedThetaRad;
@@ -1821,8 +1844,12 @@ export class ParticleCloudDecoder {
         if (ellipse.tiltWarning) {
           this.lockAcquireStreak = 0;
         } else {
-          const strongAcq = snr >= 1.95 && this.pilotAmpEma >= 0.0075;
+          // Require consecutive confident slots when the orb is still small/far (a < 28px)
+          // or carrier amplitude is weak (< 0.012) to prevent premature false-angle locks while framing.
+          const isWellFramed = ellipse.a >= 28 && this.pilotAmpEma >= 0.012;
+          const strongAcq = isWellFramed && snr >= 1.95;
           const marginalAcq = snr >= 1.65 && this.pilotAmpEma >= 0.007;
+          const requiredStreak = isWellFramed ? 2 : snr >= 2.35 ? 2 : 3;
           if (strongAcq) {
             this.lockedThetaRad = candidateTheta;
             this.pilotLocked = true;
@@ -1832,7 +1859,7 @@ export class ParticleCloudDecoder {
             this.rotDisagreeStreak = 0;
           } else if (marginalAcq) {
             this.lockAcquireStreak++;
-            if (this.lockAcquireStreak >= 2) {
+            if (this.lockAcquireStreak >= requiredStreak) {
               this.lockedThetaRad = candidateTheta;
               this.pilotLocked = true;
               this.lockAcquireStreak = 0;
@@ -1873,30 +1900,48 @@ export class ParticleCloudDecoder {
               this.rotDisagreeStreak = 0;
               this.rotJumpStreak = 0;
               this.zoneExtInit.fill(0);
+    this.ringAmpInit.fill(0);
               this.zoneDcFlipCount.fill(0);
             }
           }
         }
       }
 
-      // Update per-zone envelope (zoneMaxEma) and DC midpoint (zoneDcEma) strictly once per slot (10Hz)
+      // Update per-ring amplitude reference (10Hz) so R0/R1/R2 envelopes track each ring's true modulation depth
       const slotPilotAmp = Math.max(0.004, this.pilotAmpEma);
-      const flipThresh = Math.max(0.003, slotPilotAmp * 0.65);
+      for (let r = 0; r < 3; r++) {
+        const m = this.ringStatsOut[r].meanDiffMag;
+        if (m > 0.002) {
+          const clampedR = Math.max(0.45 * slotPilotAmp, Math.min(2.50 * slotPilotAmp, m));
+          if (!this.ringAmpInit[r]) {
+            this.ringAmpEma[r] = clampedR;
+            this.ringAmpInit[r] = 1;
+          } else {
+            this.ringAmpEma[r] = 0.78 * this.ringAmpEma[r] + 0.22 * clampedR;
+          }
+        }
+      }
+
+      // Update per-zone envelope (zoneMaxEma) and DC midpoint (zoneDcEma) strictly once per slot (10Hz)
       for (let i = 0; i < DATA_ZONES; i++) {
         if (this.dataValidRatio[i] >= 0.12) {
-          const z = DATA_ZONE_LIST[i].id;
+          const dz = DATA_ZONE_LIST[i];
+          const z = dz.id;
+          const r = dz.ring;
+          const refAmp = this.ringAmpInit[r] ? Math.max(0.004, this.ringAmpEma[r]) : slotPilotAmp;
+          const flipThresh = Math.max(0.003, refAmp * 0.65);
           const diffMag = this.dataDiffMag[i];
-          const clampedObs = Math.max(0.65 * slotPilotAmp, Math.min(4.00 * slotPilotAmp, diffMag));
+          const clampedObs = Math.max(0.60 * refAmp, Math.min(4.00 * refAmp, diffMag));
           if (!this.zoneExtInit[z]) {
-            this.zoneMaxEma[z] = 1.75 * slotPilotAmp;
+            this.zoneMaxEma[z] = 1.70 * refAmp;
             this.zoneDcEma[z] = this.dataPairMid[i];
             this.zoneDcFlipCount[z] = 0;
             this.zoneExtInit[z] = 1;
           } else if (diffMag > this.zoneMaxEma[z]) {
-            this.zoneMaxEma[z] = 0.75 * this.zoneMaxEma[z] + 0.25 * clampedObs;
+            this.zoneMaxEma[z] = 0.78 * this.zoneMaxEma[z] + 0.22 * clampedObs;
           } else {
-            const target = Math.max(clampedObs, 0.80 * slotPilotAmp);
-            this.zoneMaxEma[z] = 0.90 * this.zoneMaxEma[z] + 0.10 * target;
+            const target = Math.max(clampedObs, 0.72 * refAmp);
+            this.zoneMaxEma[z] = 0.88 * this.zoneMaxEma[z] + 0.12 * target;
           }
           if (this.dataGlareScale[i] >= 0.25 && diffMag > flipThresh) {
             if (this.zoneDcFlipCount[z] === 0) {
