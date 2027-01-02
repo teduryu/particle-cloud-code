@@ -2,93 +2,215 @@
 <html lang="ja">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="theme-color" content="#ffffff" id="theme-color-meta" />
     <title>Particle Cloud Code</title>
-    <script type="module" crossorigin src="./assets/main-CO6zt6SP.js"></script>
-    <link rel="modulepreload" crossorigin href="./assets/cameraScanner-CBDASv_s.js">
-    <link rel="stylesheet" crossorigin href="./assets/cameraScanner-DviuUzJF.css">
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3CradialGradient id='g' cx='45%25' cy='40%25' r='55%25'%3E%3Cstop offset='0%25' stop-color='%2383AEFC'/%3E%3Cstop offset='60%25' stop-color='%232BB9FB'/%3E%3Cstop offset='100%25' stop-color='%23008AF3'/%3E%3C/radialGradient%3E%3C/defs%3E%3Ccircle cx='32' cy='32' r='26' fill='url(%23g)'/%3E%3C/svg%3E"
+    />
+    <script type="module" crossorigin src="./assets/main-CmHlSiNZ.js"></script>
+    <link rel="modulepreload" crossorigin href="./assets/cameraScanner-C1ZcaR2k.js">
+    <link rel="stylesheet" crossorigin href="./assets/main-BEFTiVHb.css">
   </head>
   <body>
-    <div class="app-shell">
-      <header class="app-header">
-        <nav class="segmented-tabs" role="tablist" aria-label="モード切替">
-          <button class="tab-btn active" data-tab="emit" role="tab" aria-selected="true">送信</button>
-          <button class="tab-btn" data-tab="scan" role="tab" aria-selected="false">読み取り</button>
+    <div class="app" id="app" data-mode="emit">
+      <!-- Top Segmented Control -->
+      <header class="top-bar">
+        <nav class="segmented-control" role="tablist" aria-label="モード切替">
+          <div class="segmented-thumb" id="segmented-thumb" aria-hidden="true"></div>
+          <button
+            class="seg-btn active"
+            data-tab="emit"
+            role="tab"
+            aria-selected="true"
+            aria-controls="panel-emit"
+          >
+            送信
+          </button>
+          <button
+            class="seg-btn"
+            data-tab="scan"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-scan"
+          >
+            読み取り
+          </button>
         </nav>
       </header>
 
-      <main class="main-content">
-        <!-- TAB 1: EMIT (Minimal Apple Quick Start sheet) -->
-        <section id="panel-emit" class="panel active" role="tabpanel">
-          <div class="orb-stage" id="emit-stage">
-            <div class="apple-sheet-head">
-              <h1 class="apple-sheet-title">別の端末を待機中…</h1>
-              <p class="orb-caption" id="emit-caption">
-                このイメージをもう一方の端末のフレーム内に収めてください。
-              </p>
-            </div>
-            <canvas id="orb-canvas" width="680" height="680" aria-label="パーティクルクラウド送信画面"></canvas>
+      <!-- Main Full-Viewport Stage -->
+      <main class="stage">
+        <!-- VIEW 1: EMIT (Apple Quick Start) -->
+        <section id="panel-emit" class="view active" role="tabpanel" aria-label="送信">
+          <div class="hero-copy">
+            <h1 class="hero-title">別の端末をかざす</h1>
+            <p class="hero-subtitle">もう一方のカメラに収めてください</p>
           </div>
 
-          <div class="control-card minimal-input-card">
-            <label class="field-label" for="emit-text">送るテキストまたはURL</label>
-            <textarea
-              id="emit-text"
-              rows="2"
-              placeholder="URLやメッセージを入力..."
-            >https://teduryu.github.io/particle-cloud-code/</textarea>
-            <p class="inline-error" id="emit-error" hidden></p>
+          <div class="hero-visual" id="emit-stage">
+            <canvas
+              id="orb-canvas"
+              width="680"
+              height="680"
+              aria-label="パーティクルクラウド送信パターン"
+            ></canvas>
+          </div>
+
+          <div class="bottom-dock">
+            <button
+              type="button"
+              class="payload-pill"
+              id="btn-edit-payload"
+              aria-haspopup="dialog"
+              aria-controls="edit-sheet"
+            >
+              <span class="payload-pill-icon" id="payload-icon" aria-hidden="true"></span>
+              <span class="payload-pill-text" id="payload-preview">https://teduryu.github.io/particle-cloud-code/</span>
+              <svg class="payload-pill-edit" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                <path
+                  d="M11.6 2.4a1.5 1.5 0 0 1 2.12 2.12L6.2 12.04l-3.1.86.86-3.1 7.64-7.4Z"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.4"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </button>
           </div>
         </section>
 
-        <!-- TAB 2: SCAN (Minimal Apple Quick Start dark scanner sheet) -->
-        <section id="panel-scan" class="panel" role="tabpanel">
-          <div class="scanner-stage">
-            <div class="apple-sheet-head dark-head">
-              <h2 class="apple-sheet-title">カメラを向けて読み取る</h2>
-              <p class="apple-sheet-sub" id="scan-hint">
-                パターンを円の中に合わせてください（距離 20〜30cm）
-              </p>
-            </div>
+        <!-- VIEW 2: SCAN (Apple Quick Start Dark Camera) -->
+        <section id="panel-scan" class="view" role="tabpanel" aria-label="読み取り">
+          <div class="hero-copy">
+            <h2 class="hero-title">カメラを向ける</h2>
+            <p class="hero-subtitle" id="scan-hint">パターンを円の中に合わせてください</p>
+          </div>
 
+          <div class="hero-visual">
             <div class="viewfinder-wrap" id="viewfinder-wrap">
               <video id="scan-video" playsinline muted autoplay></video>
+
               <svg class="viewfinder-ring" viewBox="0 0 220 220" aria-hidden="true">
-                <circle class="ring-track" cx="110" cy="110" r="102" />
-                <circle id="scan-progress-arc" class="ring-progress" cx="110" cy="110" r="102" />
+                <circle class="ring-track" cx="110" cy="110" r="105" />
+                <circle id="scan-progress-arc" class="ring-progress" cx="110" cy="110" r="105" />
               </svg>
+
+              <button type="button" class="viewfinder-cta" id="btn-start-scan" aria-label="カメラを開始">
+                <svg class="cta-camera-icon" viewBox="0 0 28 24" width="28" height="24" aria-hidden="true">
+                  <path
+                    d="M10.2 3.5h7.6l1.8 2.5H23a2.5 2.5 0 0 1 2.5 2.5v10A2.5 2.5 0 0 1 23 21H5a2.5 2.5 0 0 1-2.5-2.5v-10A2.5 2.5 0 0 1 5 6h3.4l1.8-2.5Z"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.8"
+                    stroke-linejoin="round"
+                  />
+                  <circle cx="14" cy="13.2" r="4.2" fill="none" stroke="currentColor" stroke-width="1.8" />
+                </svg>
+                <span class="cta-label" id="cta-label">カメラを開始</span>
+              </button>
+
               <div class="viewfinder-check" aria-hidden="true">
-                <svg viewBox="0 0 64 64" width="64" height="64">
+                <svg viewBox="0 0 64 64" width="68" height="68">
                   <circle class="check-circle" cx="32" cy="32" r="28" />
                   <path class="check-mark" d="M20 33.5 L28.5 42 L45 24" />
                 </svg>
               </div>
             </div>
-
-            <div class="scanner-actions">
-              <button id="btn-start-scan" class="primary-btn">カメラを起動</button>
-              <button id="btn-stop-scan" class="secondary-btn dark-sec" disabled>停止</button>
-              <button id="btn-reset-scan" class="secondary-btn dark-sec">やり直す</button>
-            </div>
           </div>
 
-          <div class="control-card" id="scan-result-card">
-            <div class="result-header">
-              <h2>読み取り結果</h2>
-              <span class="status-badge" id="scan-status-badge">待機中</span>
-            </div>
-            <pre class="decoded-output" id="scan-output">ここに読み取ったテキストが表示されます</pre>
-            <div class="result-actions">
-              <button id="btn-copy-result" class="secondary-btn" disabled>コピー</button>
-              <a id="btn-open-url" class="primary-btn disabled" href="#" target="_blank" rel="noopener noreferrer">URLを開く</a>
-            </div>
+          <div class="bottom-dock">
+            <button type="button" class="scan-reset-pill" id="btn-reset-scan" hidden>
+              やり直す
+            </button>
           </div>
         </section>
       </main>
+    </div>
 
-      <footer class="app-footer">
-        <a class="footer-dev-link" href="./dev/">開発・検証ページ (/dev)</a>
-      </footer>
+    <!-- iOS Bottom Sheet: Edit Payload -->
+    <div class="sheet" id="edit-sheet" role="dialog" aria-modal="true" aria-labelledby="edit-sheet-title" hidden>
+      <div class="sheet-backdrop" data-close-sheet="edit"></div>
+      <div class="sheet-panel sheet-light">
+        <div class="sheet-grabber" aria-hidden="true"></div>
+        <div class="sheet-header">
+          <h2 class="sheet-title" id="edit-sheet-title">送る内容</h2>
+          <button type="button" class="sheet-close" data-close-sheet="edit" aria-label="閉じる">
+            <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+              <path d="M3.5 3.5l9 9m0-9l-9 9" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="input-group">
+          <textarea
+            id="emit-text"
+            rows="3"
+            placeholder="URLやテキストを入力"
+            autocomplete="off"
+            spellcheck="false"
+          >https://teduryu.github.io/particle-cloud-code/</textarea>
+          <button type="button" class="input-clear" id="btn-clear-input" aria-label="入力をクリア">
+            <svg viewBox="0 0 14 14" width="10" height="10" aria-hidden="true">
+              <path d="M3.5 3.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+            </svg>
+          </button>
+        </div>
+        <p class="sheet-error" id="emit-error" hidden></p>
+
+        <button type="button" class="ios-btn ios-btn-primary" id="btn-done-edit">完了</button>
+      </div>
+    </div>
+
+    <!-- iOS Bottom Sheet: Decoded Result -->
+    <div class="sheet" id="result-sheet" role="dialog" aria-modal="true" aria-labelledby="result-sheet-title" hidden>
+      <div class="sheet-backdrop" data-close-sheet="result"></div>
+      <div class="sheet-panel sheet-dark">
+        <div class="sheet-grabber" aria-hidden="true"></div>
+        <div class="sheet-header">
+          <div class="sheet-title-row">
+            <span class="result-check-badge" aria-hidden="true">
+              <svg viewBox="0 0 16 16" width="12" height="12">
+                <path d="M3.5 8.5l3 3 6-6.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </span>
+            <h2 class="sheet-title" id="result-sheet-title">読み取り完了</h2>
+          </div>
+          <button type="button" class="sheet-close" data-close-sheet="result" aria-label="閉じる">
+            <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+              <path d="M3.5 3.5l9 9m0-9l-9 9" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="result-box">
+          <p class="result-text" id="scan-output"></p>
+        </div>
+
+        <div class="sheet-actions">
+          <a
+            id="btn-open-url"
+            class="ios-btn ios-btn-primary"
+            href="#"
+            target="_blank"
+            rel="noopener noreferrer"
+            hidden
+          >
+            URLを開く
+          </a>
+          <button type="button" id="btn-copy-result" class="ios-btn ios-btn-secondary">
+            コピー
+          </button>
+          <button type="button" id="btn-scan-again" class="ios-btn-ghost">
+            もう一度読み取る
+          </button>
+        </div>
+      </div>
     </div>
 
   </body>
