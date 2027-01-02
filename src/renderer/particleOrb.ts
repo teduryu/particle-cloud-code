@@ -3,15 +3,15 @@ import {
   COLOR_CYAN_RGB,
   COLOR_DEEP_BLUE_RGB,
   COLOR_DEEP_CYAN_RGB,
-  computeDbpskZoneModulation,
+  computeZoneModulation,
   DEFAULT_RAMP_MS,
   DEFAULT_SLOT_DURATION_MS,
 } from '../core/modem.ts';
 import { EncodedMessage } from '../core/protocol.ts';
-import { TOTAL_ZONES } from '../core/zones.ts';
+import { RING_BLEND, RING_SPECS, SECTOR_BLEND_LO, TOTAL_ZONES } from '../core/zones.ts';
 
 /**
- * Apple Quick Start-Authentic 3D Optical Sand-Stacking Renderer (v5.0 Phase 1)
+ * Apple Quick Start-Authentic 3D Optical Sand-Stacking Renderer
  *
  * Four-pass HDR Beer-Lambert optical renderer with zero chromatic ISI bloom:
  * - Pass 1 (RGBA16F FBO, additive optical accumulation; auto-fallback to 0.25x-scaled RGBA8):
@@ -32,9 +32,9 @@ import { TOTAL_ZONES } from '../core/zones.ts';
 
 export interface OrbRenderOptions {
   theme: 'light' | 'dark';
-  chromaDepth: number;      // 0..1 (default 1.0)
+  chromaDepth: number;      // 0..1
   lumAssist: number;        // 0..0.04 (default 0.0)
-  slotDurationMs: number;   // default 100 ms (10 slots/sec)
+  slotDurationMs: number;   // slot length of the stream
   rampMs?: number;          // optional raised-cosine edge ramp (defaults to DEFAULT_RAMP_MS)
   reducedMotion: boolean;
 }
@@ -44,6 +44,17 @@ const FILAMENT_STREAMS = 460;
 const PARTICLES_PER_STREAM = 56;
 const FILAMENT_PARTICLES = FILAMENT_STREAMS * PARTICLES_PER_STREAM; // 25,760
 const TOTAL_PARTICLES = MIST_PARTICLES + FILAMENT_PARTICLES;        // 49,760
+
+const glsl = (x: number): string => x.toFixed(5);
+
+/** Ring table of core/zones.ts unrolled into shader statements. */
+const RING_FIELD_GLSL = RING_SPECS.map((ring, i) => {
+  const offset = RING_SPECS.slice(0, i).reduce((n, r) => n + r.sectors, 0);
+  const field = `ringField(${offset}, ${ring.sectors}, ${glsl(ring.phase)}, theta)`;
+  return i === 0
+    ? `  m = ${field};`
+    : `  m = mix(m, ${field}, smoothstep(${glsl(ring.rMin - RING_BLEND)}, ${glsl(ring.rMin + RING_BLEND)}, r));`;
+}).join('\n');
 
 const ACCUM_VERTEX_SHADER_SRC = `#version 300 es
 precision highp float;
@@ -60,7 +71,7 @@ uniform float uChromaDepth;
 uniform float uReducedMotion;
 uniform float uDensityScale; // 1.0 for RGBA16F, 0.22 for scaled RGBA8 fallback
 uniform float uMaxPointSize;
-uniform float uZoneMod[36];
+uniform float uZoneMod[${TOTAL_ZONES}];
 
 out float vModT;
 out float vDensity;
@@ -103,39 +114,23 @@ vec3 fluidVelocity(vec3 p, float t) {
   return (v1 * 0.135 + v2 * 0.064 + v3 * 0.024 + current) * 0.46;
 }
 
-// Smooth bilinearly blended lookup on a single ring (zero sharp sector edges)
-float sampleRingSmooth(int ringOffset, int sectorCount, float theta, float edgeLo, float edgeHi) {
-  float fCount = float(sectorCount);
-  float stepAng = TWO_PI / fCount;
-  float sCont = mod(theta, TWO_PI) / stepAng;
-  int s0 = int(floor(sCont)) % sectorCount;
-  int s1 = (s0 + 1) % sectorCount;
-  float frac = fract(sCont);
-  float w = smoothstep(edgeLo, edgeHi, frac);
-  float m0 = uZoneMod[ringOffset + s0];
-  float m1 = uZoneMod[ringOffset + s1];
-  return mix(m0, m1, w);
+// Colour field of one ring: flat inside each cell, smoothly blended at sector borders
+float ringField(int offset, int sectors, float phase, float theta) {
+  float pos = mod(theta, TWO_PI) / TWO_PI * float(sectors) - phase + float(sectors);
+  int s0 = int(floor(pos));
+  float m0 = uZoneMod[offset + s0 % sectors];
+  float m1 = uZoneMod[offset + (s0 + 1) % sectors];
+  return mix(m0, m1, smoothstep(${glsl(SECTOR_BLEND_LO)}, ${glsl(1 - SECTOR_BLEND_LO)}, pos - floor(pos)));
 }
 
-// Continuous C1-smooth spatial modulation field M(u, v) over canonical disk (r <= 1.0)
+// Continuous modulation field over the disk; same function as sampleModField() in core/zones.ts
 float sampleModField(vec2 uv) {
   float r = length(uv);
   if (r > 1.04) return 0.0;
   float theta = atan(uv.y, uv.x);
-  if (theta < 0.0) theta += TWO_PI;
-
-  float m0 = sampleRingSmooth(0, 4, theta, 0.24, 0.76);
-  float m1 = sampleRingSmooth(4, 12, theta, 0.28, 0.72);
-  // Tighter transition on 18° outer sectors preserves flat-top chroma under camera 4:2:0 blur
-  float m2 = sampleRingSmooth(16, 20, theta, 0.36, 0.64);
-
-  float b01 = smoothstep(0.33, 0.39, r);
-  float b12 = smoothstep(0.63, 0.69, r);
-  float m = mix(mix(m0, m1, b01), m2, b12);
-
-  float coreFade = smoothstep(0.02, 0.08, r);
-  float outerFade = 1.0 - smoothstep(0.95, 1.03, r);
-  return m * coreFade * outerFade;
+  float m = 0.0;
+${RING_FIELD_GLSL}
+  return m * smoothstep(0.0, 0.04, r) * (1.0 - smoothstep(0.95, 1.03, r));
 }
 
 void main() {
@@ -178,7 +173,7 @@ void main() {
     }
   }
 
-  // Subtle 3D spherical perspective projection (calibrated to fitOrbEllipse scale=2.02)
+  // Subtle 3D spherical perspective projection 
   float persp = 1.0 / (3.2 - p.z * 0.44);
   vec2 canonicalUv = p.xy * (3.40 * persp);
 
@@ -851,31 +846,20 @@ export class ParticleOrbRenderer {
     this.options = { ...this.options, ...partial };
   }
 
-  getCurrentSlotInfo(timeMs: number): {
-    slotIndex: number;
-    blockIndex: number;
-    totalBlocks: number;
-  } {
-    if (!this.message || this.message.slots.length === 0) {
-      return { slotIndex: 0, blockIndex: 0, totalBlocks: 0 };
-    }
-    const totalSlots = this.message.slots.length;
-    const slotIndex = ((Math.floor(timeMs / this.options.slotDurationMs) % totalSlots) + totalSlots) % totalSlots;
-    const blockIndex = Math.floor(slotIndex / this.message.profile.slots);
-    return {
-      slotIndex,
-      blockIndex,
-      totalBlocks: this.message.totalBlocks,
-    };
+  /** Slot of the repeating stream shown at `timeMs`. */
+  getCurrentSlot(timeMs: number): number {
+    const period = this.message?.slotStates.length ?? 0;
+    if (period === 0) return 0;
+    return ((Math.floor(timeMs / this.options.slotDurationMs) % period) + period) % period;
   }
 
   renderAt(timeMs: number): void {
     if (this.contextLost) return;
     if (this.needsResize) this.resize();
     const gl = this.gl;
-    if (this.message && this.message.dbpskStates.length > 0) {
-      computeDbpskZoneModulation(
-        this.message.dbpskStates,
+    if (this.message) {
+      computeZoneModulation(
+        this.message.slotStates,
         timeMs,
         this.options.slotDurationMs,
         this.options.rampMs ?? DEFAULT_RAMP_MS,

@@ -3,16 +3,17 @@ import {
   COLOR_CYAN_RGB,
   COLOR_DEEP_BLUE_RGB,
   COLOR_DEEP_CYAN_RGB,
-  computeDbpskZoneModulation,
+  computeZoneModulation,
   DEFAULT_RAMP_MS,
+  DEFAULT_CHROMA_DEPTH,
   DEFAULT_SLOT_DURATION_MS,
 } from '../core/modem.ts';
 import { EncodedMessage } from '../core/protocol.ts';
-import { sampleZoneIndex, TOTAL_ZONES } from '../core/zones.ts';
+import { sampleModField, TOTAL_ZONES } from '../core/zones.ts';
 import { ROI_SIZE } from '../decoder/cvPipeline.ts';
 
 /**
- * Phase 0 Deterministic Realistic Optical Channel Simulator (v5.0 Rev.2 — Audited).
+ * Deterministic simulator of a phone camera filming the cloud on another phone's screen.
  *
  * Models real-world iPhone-to-iPhone optical impairments on a 128x128 RGBA camera ROI:
  * - Exact 3D projective tilt homography (true circle-center shift + keystone foreshortening)
@@ -22,9 +23,8 @@ import { ROI_SIZE } from '../decoder/cvPipeline.ts';
  * - Linear-light Beer-Lambert particle sand density, defocus blur, and additive glare + soft shoulder
  * - Night Shift / warm tungsten AWB gain matrix + optional warm ambient glass veil
  * - Independent per-channel RGGB photon shot noise + independent per-channel sensor read noise
- * - Zero-allocation scratch buffer reuse for fast multi-trial CI benchmarks
- *
- * Backward-compatible with existing tests/loopback.test.ts and src/main.ts Tab 3.
+ * - Reflections (window, ceiling light, room) that drift over the glass, auto-exposure and clipping
+ * - Zero-allocation scratch buffer reuse for fast multi-trial benchmarks
  */
 
 export interface OpticalChannelParams {
@@ -40,7 +40,6 @@ export interface OpticalChannelParams {
   theme: 'light' | 'dark';
   slotDurationMs: number;
 
-  // --- Phase 0 Realistic Optical Channel Extensions ---
   projectiveTilt: boolean;
   focalRatio: number;         // Z / R >= 1.05 (typical phone: 2.2-3.0)
   rollingShutterMs: number;   // CMOS readout skew across ROI height in ms (12-24 ms)
@@ -58,6 +57,10 @@ export interface OpticalChannelParams {
   awbDriftAmp?: number;       // Time-varying sinusoidal AE/AWB drift amplitude (0..0.5)
   flickerAmp?: number;        // 50/60 Hz indoor ambient flicker amplitude (0..0.15)
   chromaSubsample420?: boolean; // Simulate YUV 4:2:0 2x2 chroma subsampling
+  orbRadius: number;            // Orb radius as a fraction of the ROI side (0.39 = well framed)
+  exposureGain: number;         // Auto-exposure gain applied in linear light before clipping
+  reflection: 'none' | 'window' | 'tube' | 'room'; // Structured reflection drifting over the glass
+  deskBackground: boolean;      // Dark desk visible beyond the phone's screen edges
 }
 
 export interface SimulatedFrameMeta {
@@ -105,7 +108,7 @@ export const DEFAULT_CHANNEL_PARAMS: OpticalChannelParams = {
   noiseSigma: 6.0,
   nightShift: 0.0,
   glareIntensity: 0.0,
-  chromaDepth: 1.0,
+  chromaDepth: DEFAULT_CHROMA_DEPTH,
   lumAssist: 0.0,
   theme: 'light',
   slotDurationMs: DEFAULT_SLOT_DURATION_MS,
@@ -126,6 +129,10 @@ export const DEFAULT_CHANNEL_PARAMS: OpticalChannelParams = {
   awbDriftAmp: 0,
   flickerAmp: 0,
   chromaSubsample420: false,
+  orbRadius: 0.39,
+  exposureGain: 1,
+  reflection: 'none',
+  deskBackground: false,
 };
 
 export interface BenchmarkPreset {
@@ -138,7 +145,7 @@ export interface BenchmarkPreset {
 }
 
 /**
- * Deterministic Phase 0 CI benchmark presets covering ideal baseline through severe real-world impairments.
+ * Benchmark presets covering ideal baseline through severe real-world impairments.
  */
 export const REALISTIC_BENCHMARK_PRESETS: readonly BenchmarkPreset[] = [
   {
@@ -314,6 +321,129 @@ export const REALISTIC_BENCHMARK_PRESETS: readonly BenchmarkPreset[] = [
       theme: 'light',
     },
   },
+  {
+    id: 'iphone_60fps',
+    label: 'Handheld 60fps (drifting white balance, 50 Hz flicker, 4:2:0 video, timing jitter)',
+    fps: 60,
+    maxSeconds: 8,
+    frameJitterMs: 2.5,
+    params: {
+      rotationDeg: 352,
+      tiltDeg: 15,
+      tiltAxisDeg: 30,
+      projectiveTilt: true,
+      focalRatio: 3,
+      rollingShutterMs: 10,
+      exposureMs: 16.7,
+      particleSand: true,
+      coverageFloor: 0.75,
+      blurSigmaPx: 0.7,
+      tremorPx: 2.5,
+      rollDriftDegPerSec: 1.5,
+      noiseSigma: 5.5,
+      shotNoiseScale: 0.6,
+      awbDriftAmp: 0.25,
+      flickerAmp: 0.04,
+      chromaSubsample420: true,
+      theme: 'light',
+    },
+  },
+  {
+    id: 'reflection_window',
+    label: 'Bright window reflected in the glass, drifting',
+    fps: 30,
+    maxSeconds: 8,
+    params: {
+      rotationDeg: 132,
+      tiltDeg: 15,
+      tiltAxisDeg: 35,
+      projectiveTilt: true,
+      focalRatio: 2.5,
+      rollingShutterMs: 16,
+      exposureMs: 20,
+      particleSand: true,
+      coverageFloor: 0.75,
+      blurSigmaPx: 0.7,
+      tremorPx: 3.0,
+      noiseSigma: 5.5,
+      shotNoiseScale: 0.6,
+      reflection: 'window',
+      exposureGain: 0.66,
+      theme: 'light',
+    },
+  },
+  {
+    id: 'reflection_tube',
+    label: 'Ceiling light reflected in the glass, clipping, drifting',
+    fps: 30,
+    maxSeconds: 8,
+    params: {
+      rotationDeg: 132,
+      tiltDeg: 15,
+      tiltAxisDeg: 35,
+      projectiveTilt: true,
+      focalRatio: 2.5,
+      rollingShutterMs: 16,
+      exposureMs: 20,
+      particleSand: true,
+      coverageFloor: 0.75,
+      blurSigmaPx: 0.7,
+      tremorPx: 3.0,
+      noiseSigma: 5.5,
+      shotNoiseScale: 0.6,
+      reflection: 'tube',
+      exposureGain: 0.9,
+      theme: 'light',
+    },
+  },
+  {
+    id: 'reflection_room',
+    label: 'Textured room reflected over the whole glass',
+    fps: 30,
+    maxSeconds: 8,
+    params: {
+      rotationDeg: 132,
+      tiltDeg: 15,
+      tiltAxisDeg: 35,
+      projectiveTilt: true,
+      focalRatio: 2.5,
+      rollingShutterMs: 16,
+      exposureMs: 20,
+      particleSand: true,
+      coverageFloor: 0.75,
+      blurSigmaPx: 0.7,
+      tremorPx: 3.0,
+      noiseSigma: 5.5,
+      shotNoiseScale: 0.6,
+      reflection: 'room',
+      exposureGain: 0.8,
+      theme: 'light',
+    },
+  },
+  {
+    id: 'far_on_desk',
+    label: 'Far away, dark desk around the phone',
+    fps: 30,
+    maxSeconds: 8,
+    params: {
+      rotationDeg: 132,
+      tiltDeg: 15,
+      tiltAxisDeg: 35,
+      projectiveTilt: true,
+      focalRatio: 2.5,
+      rollingShutterMs: 16,
+      exposureMs: 20,
+      particleSand: true,
+      coverageFloor: 0.75,
+      blurSigmaPx: 0.7,
+      tremorPx: 3.0,
+      noiseSigma: 5.5,
+      shotNoiseScale: 0.6,
+      orbRadius: 0.24,
+      deskBackground: true,
+      theme: 'light',
+    },
+  },
 ];
 
 // Fast IEC 61966-2-1 sRGB <-> Linear LUTs (eliminates millions of Math.pow calls in CI sweeps)
@@ -392,7 +522,7 @@ function computeExposureAveragedModulation(
   for (let s = 0; s < n; s++) {
     const frac = n === 1 ? 0 : (s + 0.5) / n - 0.5;
     const t = tCenterMs + frac * exposureMs;
-    computeDbpskZoneModulation(msg.dbpskStates, t, slotDurationMs, DEFAULT_RAMP_MS, modTmp);
+    computeZoneModulation(msg.slotStates, t, slotDurationMs, DEFAULT_RAMP_MS, modTmp);
     for (let z = 0; z < TOTAL_ZONES; z++) {
       out[z] += modTmp[z] * invN;
     }
@@ -471,6 +601,43 @@ function applySeparableBlur(
   }
 }
 
+const smoothEdge = (x: number): number => {
+  const t = Math.max(0, Math.min(1, x));
+  return t * t * (3 - 2 * t);
+};
+
+/** Linear-light reflection added at (x, y) px from the orb centre; it sways against the orb. */
+function reflectionAt(
+  kind: OpticalChannelParams['reflection'],
+  x: number,
+  y: number,
+  timeMs: number,
+  out: [number, number, number]
+): void {
+  const u = x - 6 * Math.sin(timeMs * 0.0021);
+  const v = y - 5 * Math.cos(timeMs * 0.0017);
+  if (kind === 'window') {
+    const k =
+      smoothEdge((22 - Math.abs(u - 18)) / 3) *
+      smoothEdge((26 - Math.abs(v + 12)) / 3) *
+      (Math.abs(u - 18) < 1.5 ? 0.3 : 1);
+    out[0] = 0.45 * k;
+    out[1] = 0.47 * k;
+    out[2] = 0.5 * k;
+  } else if (kind === 'tube') {
+    const k = smoothEdge((8 - Math.abs(u * 0.5 + v * 0.866 + 8)) / 3);
+    out[0] = 2 * k;
+    out[1] = 1.95 * k;
+    out[2] = 1.8 * k;
+  } else {
+    const k = (0.5 + 0.5 * Math.sin(u * 0.11 + 1)) * (0.5 + 0.5 * Math.sin(v * 0.09 + 0.5));
+    const c = 0.5 + 0.5 * Math.sin(u * 0.07 + v * 0.05);
+    out[0] = 0.3 * k * (0.7 + 0.6 * c);
+    out[1] = 0.28 * k;
+    out[2] = 0.25 * k * (1.3 - 0.6 * c);
+  }
+}
+
 /**
  * Synthesize a single degraded 128x128 RGBA camera frame at timestamp timeMs.
  * Optional `scratch` enables zero-allocation multi-trial sweeps; optional `outMeta` captures ground truth.
@@ -527,7 +694,7 @@ export function synthesizeCameraFrame(
   const cx = size * 0.5 + dx;
   const cy = size * 0.5 + dy;
 
-  const baseR = size * 0.39;
+  const baseR = size * p.orbRadius;
   const tiltRad = (tiltDeg * Math.PI) / 180;
   const cosT = Math.cos(tiltRad);
   const sinT = Math.sin(tiltRad);
@@ -571,6 +738,7 @@ export function synthesizeCameraFrame(
     outMeta.rotationDegEffective = p.rotationDeg + cameraRollDeg;
   }
 
+  const refl: [number, number, number] = [0, 0, 0];
   for (let y = 0; y < size; y++) {
     const bandIdx = rsBands === 1 ? 0 : Math.min(rsBands - 1, Math.floor((y * rsBands) / size));
     const zoneMod = buf.bandMods[bandIdx];
@@ -608,8 +776,7 @@ export function synthesizeCameraFrame(
       let lB = bgLinB;
 
       if (dist <= 1.04) {
-        const zIdx = sampleZoneIndex(u, v, rotRad, 0.0);
-        const modVal = zIdx >= 0 ? zoneMod[zIdx] : 0;
+        const modVal = sampleModField(zoneMod, u, v, rotRad);
         const tMod = Math.max(0, Math.min(1, 0.5 + 0.5 * modVal * p.chromaDepth));
         const lumMul = 1 + modVal * p.lumAssist;
         const crL = (MID_MINUS_LIN[0] + (MID_PLUS_LIN[0] - MID_MINUS_LIN[0]) * tMod) * lumMul;
@@ -662,6 +829,21 @@ export function synthesizeCameraFrame(
         lG += p.ambientWarmVeil * 0.88;
         lB += p.ambientWarmVeil * 0.42;
       }
+
+      if (p.deskBackground && Math.abs(rx) > baseR * 1.64) {
+        lR = 0.07;
+        lG = 0.05;
+        lB = 0.03;
+      }
+      if (p.reflection !== 'none') {
+        reflectionAt(p.reflection, rx, ry, timeMs, refl);
+        lR += refl[0];
+        lG += refl[1];
+        lB += refl[2];
+      }
+      lR *= p.exposureGain;
+      lG *= p.exposureGain;
+      lB *= p.exposureGain;
 
       // Physically additive specular glare + soft tone-mapping shoulder
       if (glareIntensity > 0) {

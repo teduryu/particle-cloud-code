@@ -1,4 +1,4 @@
-import { DEFAULT_SLOT_DURATION_MS } from './core/modem.ts';
+import { DEFAULT_CHROMA_DEPTH, DEFAULT_SLOT_DURATION_MS } from './core/modem.ts';
 import { encodeMessage } from './core/protocol.ts';
 import { FrameTelemetry } from './decoder/cvPipeline.ts';
 import { ParticleOrbRenderer } from './renderer/particleOrb.ts';
@@ -11,7 +11,6 @@ const TEXT_ICON_SVG = `<svg viewBox="0 0 16 16" width="15" height="15"><path d="
 
 // --- Shared State ---
 let currentMode: 'emit' | 'scan' = 'emit';
-let currentMsgId = 0;
 let orbRenderer: ParticleOrbRenderer | null = null;
 let lastDecodedText = '';
 let resultSheetTimer: number | null = null;
@@ -144,13 +143,11 @@ function syncPayloadPill(): void {
   btnClearInput.hidden = emitTextarea.value.length === 0;
 }
 
-async function updateEncodedMessage(): Promise<void> {
+function updateEncodedMessage(): void {
   syncPayloadPill();
   const text = emitTextarea.value;
-  currentMsgId = (currentMsgId + 1) & 0x03;
   try {
-    const encoded = await encodeMessage(text, currentMsgId, true);
-    orbRenderer?.setMessage(encoded);
+    orbRenderer?.setMessage(encodeMessage(text));
     emitError.hidden = true;
     emitError.textContent = '';
   } catch (err) {
@@ -162,7 +159,7 @@ async function updateEncodedMessage(): Promise<void> {
 try {
   orbRenderer = new ParticleOrbRenderer(orbCanvas, {
     theme: 'light',
-    chromaDepth: 1.0,
+    chromaDepth: DEFAULT_CHROMA_DEPTH,
     lumAssist: 0.0,
     slotDurationMs: DEFAULT_SLOT_DURATION_MS,
     reducedMotion: osReduced,
@@ -173,7 +170,7 @@ try {
 }
 
 emitTextarea.addEventListener('input', () => {
-  void updateEncodedMessage();
+  updateEncodedMessage();
 });
 
 emitTextarea.addEventListener('keydown', (ev) => {
@@ -194,7 +191,7 @@ btnEditPayload.addEventListener('click', () => {
 
 btnClearInput.addEventListener('click', () => {
   emitTextarea.value = '';
-  void updateEncodedMessage();
+  updateEncodedMessage();
   emitTextarea.focus();
 });
 
@@ -202,7 +199,7 @@ btnDoneEdit.addEventListener('click', () => {
   closeSheet(editSheet);
 });
 
-void updateEncodedMessage();
+updateEncodedMessage();
 
 // --- Scan Logic ---
 function showDecodedResult(text: string): void {
@@ -239,14 +236,11 @@ function resetScanState(): void {
 }
 
 function updateScanUi(tel: FrameTelemetry): void {
-  const frac =
-    tel.assembler.totalBlocks > 0
-      ? tel.assembler.receivedCount / tel.assembler.totalBlocks
-      : 0;
-  scanProgressArc.style.strokeDashoffset = String(RING_CIRCUMFERENCE * (1 - frac));
-  scanProgressArc.style.stroke = tel.assembler.complete ? '#30d158' : '#0a84ff';
+  const { receiver } = tel;
+  scanProgressArc.style.strokeDashoffset = String(RING_CIRCUMFERENCE * (1 - receiver.progress));
+  scanProgressArc.style.stroke = receiver.complete ? '#30d158' : '#0a84ff';
 
-  if (tel.assembler.complete && tel.assembler.text !== null) {
+  if (receiver.complete && receiver.text !== null) {
     viewfinderWrap.classList.remove('locking');
     viewfinderWrap.classList.add('done');
     scanHint.textContent = '読み取りました';
@@ -257,7 +251,7 @@ function updateScanUi(tel: FrameTelemetry): void {
       if (typeof navigator.vibrate === 'function') {
         navigator.vibrate(15);
       }
-      const decoded = tel.assembler.text;
+      const decoded = receiver.text;
       resultSheetTimer = window.setTimeout(() => {
         resultSheetTimer = null;
         if (currentMode === 'scan') {
@@ -268,7 +262,7 @@ function updateScanUi(tel: FrameTelemetry): void {
     return;
   }
 
-  btnResetScan.hidden = tel.assembler.receivedCount === 0;
+  btnResetScan.hidden = receiver.progress === 0;
 
   if (tel.ellipse.tiltWarning) {
     viewfinderWrap.classList.remove('locking', 'done');
