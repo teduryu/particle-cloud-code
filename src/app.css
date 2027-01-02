@@ -1,0 +1,794 @@
+:root {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Hiragino Sans", "Hiragino Kaku Gothic ProN", sans-serif;
+  --ease-spring: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+
+  --blue-light: #007aff;
+  --blue-dark: #0a84ff;
+  --green-dark: #30d158;
+  --red: #ff3b30;
+
+  --text-light: #1d1d1f;
+  --secondary-light: #86868b;
+  --text-dark: #f5f5f7;
+  --secondary-dark: rgba(235, 235, 245, 0.6);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  overflow: hidden;
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: manipulation;
+}
+
+/* --- App Root & Seamless Light/Dark Canvas --- */
+.app {
+  position: relative;
+  width: 100%;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: #ffffff;
+  color: var(--text-light);
+  transition: background-color 0.38s var(--ease-spring), color 0.38s var(--ease-spring);
+}
+
+.app[data-mode="scan"] {
+  background: #000000;
+  color: var(--text-dark);
+}
+
+/* --- Top Bar & iOS Segmented Control --- */
+.top-bar {
+  flex: 0 0 auto;
+  display: flex;
+  justify-content: center;
+  padding: max(14px, calc(env(safe-area-inset-top) + 8px)) 20px 8px;
+  z-index: 10;
+}
+
+.segmented-control {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  width: 212px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(118, 118, 128, 0.12);
+  transition: background-color 0.35s var(--ease-spring);
+}
+
+.app[data-mode="scan"] .segmented-control {
+  background: rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+}
+
+.segmented-thumb {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: calc(50% - 3px);
+  height: calc(100% - 6px);
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow:
+    0 2px 8px rgba(0, 0, 0, 0.1),
+    0 0.5px 1px rgba(0, 0, 0, 0.06);
+  transition:
+    transform 0.36s var(--ease-spring),
+    background-color 0.35s var(--ease-spring),
+    box-shadow 0.35s var(--ease-spring);
+  will-change: transform;
+}
+
+.app[data-mode="scan"] .segmented-thumb {
+  transform: translateX(100%);
+  background: rgba(255, 255, 255, 0.24);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.32);
+}
+
+.seg-btn {
+  position: relative;
+  z-index: 1;
+  border: none;
+  background: transparent;
+  color: var(--secondary-light);
+  font: inherit;
+  font-size: 0.875rem;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  padding: 7px 0;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: color 0.24s ease;
+}
+
+.seg-btn.active {
+  color: var(--text-light);
+  font-weight: 600;
+}
+
+.app[data-mode="scan"] .seg-btn {
+  color: rgba(235, 235, 245, 0.65);
+}
+
+.app[data-mode="scan"] .seg-btn.active {
+  color: #ffffff;
+}
+
+/* --- Main Stage --- */
+.stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+}
+
+.view {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: 20px 24px max(24px, calc(env(safe-area-inset-bottom) + 14px));
+  opacity: 0;
+  transform: scale(0.985);
+  pointer-events: none;
+  visibility: hidden;
+  transition:
+    opacity 0.28s var(--ease-out),
+    transform 0.34s var(--ease-spring),
+    visibility 0.28s;
+}
+
+.view.active {
+  opacity: 1;
+  transform: scale(1);
+  pointer-events: auto;
+  visibility: visible;
+}
+
+/* --- Typography Header --- */
+.hero-copy {
+  text-align: center;
+  max-width: 340px;
+  padding-top: min(3vh, 22px);
+}
+
+.hero-title {
+  margin: 0;
+  font-size: clamp(1.625rem, 5.2vw, 2rem);
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.18;
+}
+
+.hero-subtitle {
+  margin: 8px 0 0;
+  font-size: 0.9375rem;
+  font-weight: 400;
+  letter-spacing: -0.01em;
+  line-height: 1.45;
+  color: var(--secondary-light);
+  min-height: 1.45em;
+  transition: color 0.3s ease;
+}
+
+.app[data-mode="scan"] .hero-subtitle {
+  color: var(--secondary-dark);
+}
+
+/* --- Center Hero Visual --- */
+.hero-visual {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+#orb-canvas {
+  width: min(350px, 80vw, 46dvh);
+  height: min(350px, 80vw, 46dvh);
+  display: block;
+}
+
+.init-error {
+  margin: 0;
+  font-size: 0.9rem;
+  color: var(--red);
+  text-align: center;
+  max-width: 300px;
+}
+
+/* --- Bottom Dock --- */
+.bottom-dock {
+  flex: 0 0 auto;
+  width: 100%;
+  max-width: 360px;
+  min-height: 48px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding-bottom: min(1.5vh, 10px);
+}
+
+/* Payload Capsule Pill (Emit View) */
+.payload-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  height: 44px;
+  padding: 0 16px;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  border-radius: 999px;
+  background: rgba(118, 118, 128, 0.09);
+  color: var(--text-light);
+  font: inherit;
+  font-size: 0.875rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color 0.18s ease,
+    transform 0.18s var(--ease-spring),
+    border-color 0.18s ease;
+}
+
+.payload-pill:hover {
+  background: rgba(118, 118, 128, 0.14);
+}
+
+.payload-pill:active {
+  transform: scale(0.97);
+  background: rgba(118, 118, 128, 0.18);
+}
+
+.payload-pill-icon {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--blue-light);
+}
+
+.payload-pill-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 220px;
+  letter-spacing: -0.01em;
+}
+
+.payload-pill-edit {
+  flex: 0 0 auto;
+  color: var(--secondary-light);
+  margin-left: 2px;
+}
+
+/* --- Scan Circular Viewfinder --- */
+.viewfinder-wrap {
+  position: relative;
+  width: min(296px, 76vw, 43dvh);
+  height: min(296px, 76vw, 43dvh);
+  border-radius: 50%;
+  overflow: hidden;
+  background: #141416;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08);
+  transition: box-shadow 0.35s var(--ease-out), transform 0.35s var(--ease-spring);
+}
+
+#scan-video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity 0.3s ease;
+}
+
+.viewfinder-wrap.active #scan-video {
+  opacity: 1;
+}
+
+.viewfinder-ring {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  transform: rotate(-90deg);
+  pointer-events: none;
+}
+
+.ring-track {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.2);
+  stroke-width: 2;
+  transition: stroke 0.28s ease;
+}
+
+.viewfinder-wrap.active .ring-track {
+  stroke: rgba(10, 132, 255, 0.55);
+}
+
+.viewfinder-wrap.locking .ring-track {
+  stroke: rgba(10, 132, 255, 0.85);
+}
+
+.viewfinder-wrap.done .ring-track {
+  stroke: rgba(48, 209, 88, 0.65);
+}
+
+.ring-progress {
+  fill: none;
+  stroke: var(--blue-dark);
+  stroke-width: 4;
+  stroke-linecap: round;
+  stroke-dasharray: 660;
+  stroke-dashoffset: 660;
+  transition: stroke-dashoffset 0.22s ease, stroke 0.22s ease;
+}
+
+.viewfinder-wrap.locking {
+  box-shadow:
+    0 0 0 2px rgba(10, 132, 255, 0.45),
+    0 0 36px rgba(10, 132, 255, 0.32);
+  animation: quickstart-pulse 1.9s ease-in-out infinite;
+}
+
+.viewfinder-wrap.done {
+  box-shadow:
+    0 0 0 3px rgba(48, 209, 88, 0.65),
+    0 0 38px rgba(48, 209, 88, 0.38);
+  animation: none;
+}
+
+/* In-Circle Idle Camera CTA */
+.viewfinder-cta {
+  position: absolute;
+  inset: 0;
+  border: none;
+  border-radius: 50%;
+  background: radial-gradient(circle at 50% 40%, rgba(44, 44, 46, 0.72), rgba(20, 20, 22, 0.92));
+  color: #ffffff;
+  font: inherit;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  cursor: pointer;
+  transition: opacity 0.25s ease, transform 0.2s var(--ease-spring);
+}
+
+.viewfinder-cta:active {
+  transform: scale(0.97);
+}
+
+.cta-camera-icon {
+  color: var(--blue-dark);
+}
+
+.cta-label {
+  font-size: 0.9375rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.viewfinder-wrap.active .viewfinder-cta {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Completion Checkmark Overlay */
+.viewfinder-check {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.42);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  opacity: 0;
+  transform: scale(0.84);
+  pointer-events: none;
+  transition: opacity 0.26s ease, transform 0.38s var(--ease-spring);
+}
+
+.viewfinder-wrap.done .viewfinder-check {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.check-circle {
+  fill: var(--green-dark);
+}
+
+.check-mark {
+  fill: none;
+  stroke: #ffffff;
+  stroke-width: 4.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-dasharray: 37;
+  stroke-dashoffset: 37;
+  transition: stroke-dashoffset 0.38s var(--ease-out) 0.08s;
+}
+
+.viewfinder-wrap.done .check-mark {
+  stroke-dashoffset: 0;
+}
+
+@keyframes quickstart-pulse {
+  0%,
+  100% {
+    box-shadow:
+      0 0 0 2px rgba(10, 132, 255, 0.3),
+      0 0 22px rgba(10, 132, 255, 0.22);
+  }
+  50% {
+    box-shadow:
+      0 0 0 4px rgba(10, 132, 255, 0.58),
+      0 0 40px rgba(10, 132, 255, 0.42);
+  }
+}
+
+.scan-reset-pill {
+  height: 40px;
+  padding: 0 20px;
+  border: none;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  color: #ffffff;
+  font: inherit;
+  font-size: 0.875rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.18s ease, transform 0.18s var(--ease-spring);
+}
+
+.scan-reset-pill:active {
+  transform: scale(0.96);
+  background: rgba(255, 255, 255, 0.22);
+}
+
+/* --- Native iOS Bottom Sheets --- */
+.sheet {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.sheet[hidden] {
+  display: none;
+}
+
+.sheet-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.36);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  opacity: 0;
+  transition: opacity 0.28s ease;
+}
+
+.sheet.open .sheet-backdrop {
+  opacity: 1;
+}
+
+.sheet-panel {
+  position: relative;
+  width: 100%;
+  max-width: 480px;
+  border-radius: 32px 32px 0 0;
+  padding: 10px 22px max(24px, calc(env(safe-area-inset-bottom) + 16px));
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  transform: translateY(100%);
+  transition: transform 0.42s var(--ease-spring);
+  will-change: transform;
+}
+
+.sheet.open .sheet-panel {
+  transform: translateY(0);
+}
+
+.sheet-light {
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(30px) saturate(180%);
+  -webkit-backdrop-filter: blur(30px) saturate(180%);
+  color: var(--text-light);
+  box-shadow: 0 -10px 40px rgba(0, 0, 0, 0.14);
+}
+
+.sheet-dark {
+  background: rgba(28, 28, 30, 0.94);
+  backdrop-filter: blur(30px) saturate(180%);
+  -webkit-backdrop-filter: blur(30px) saturate(180%);
+  color: var(--text-dark);
+  border-top: 0.5px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 -10px 40px rgba(0, 0, 0, 0.5);
+}
+
+.sheet-grabber {
+  width: 36px;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(118, 118, 128, 0.3);
+  margin: 0 auto 2px;
+}
+
+.sheet-dark .sheet-grabber {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.sheet-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.sheet-title-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.sheet-title {
+  margin: 0;
+  font-size: 1.125rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.result-check-badge {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--green-dark);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sheet-close {
+  width: 30px;
+  height: 30px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(118, 118, 128, 0.14);
+  color: var(--secondary-light);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.15s ease, transform 0.15s ease;
+}
+
+.sheet-close:active {
+  transform: scale(0.92);
+}
+
+.sheet-dark .sheet-close {
+  background: rgba(255, 255, 255, 0.14);
+  color: rgba(235, 235, 245, 0.75);
+}
+
+/* Input Group inside Edit Sheet */
+.input-group {
+  position: relative;
+}
+
+.input-group textarea {
+  width: 100%;
+  border: 1.5px solid transparent;
+  border-radius: 16px;
+  padding: 13px 40px 13px 15px;
+  font: inherit;
+  font-size: 1rem;
+  line-height: 1.45;
+  color: var(--text-light);
+  background: rgba(118, 118, 128, 0.1);
+  resize: none;
+  user-select: text;
+  -webkit-user-select: text;
+  transition: border-color 0.2s ease, background-color 0.2s ease;
+}
+
+.input-group textarea:focus {
+  outline: none;
+  background: #ffffff;
+  border-color: var(--blue-light);
+  box-shadow: 0 0 0 3px rgba(0, 122, 255, 0.14);
+}
+
+.input-clear {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(118, 118, 128, 0.28);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+
+.input-clear[hidden] {
+  display: none;
+}
+
+.input-clear:active {
+  transform: scale(0.9);
+}
+
+.sheet-error {
+  margin: -6px 2px 0;
+  font-size: 0.8125rem;
+  color: var(--red);
+}
+
+/* Decoded Result Box inside Result Sheet */
+.result-box {
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.08);
+  padding: 14px 16px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.result-text {
+  margin: 0;
+  font-size: 0.96875rem;
+  line-height: 1.5;
+  color: #ffffff;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+/* iOS Action Buttons */
+.sheet-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ios-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 50px;
+  border: none;
+  border-radius: 14px;
+  font: inherit;
+  font-size: 1rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  text-decoration: none;
+  cursor: pointer;
+  transition: opacity 0.15s ease, transform 0.16s var(--ease-spring), background-color 0.15s ease;
+}
+
+.ios-btn[hidden] {
+  display: none;
+}
+
+.ios-btn:active {
+  transform: scale(0.98);
+  opacity: 0.88;
+}
+
+.ios-btn-primary {
+  background: var(--blue-light);
+  color: #ffffff;
+}
+
+.sheet-dark .ios-btn-primary {
+  background: var(--blue-dark);
+}
+
+.ios-btn-secondary {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.ios-btn-ghost {
+  border: none;
+  background: transparent;
+  color: var(--blue-dark);
+  font: inherit;
+  font-size: 0.9375rem;
+  font-weight: 500;
+  padding: 8px 0 2px;
+  cursor: pointer;
+}
+
+.ios-btn-ghost:active {
+  opacity: 0.65;
+}
+
+/* --- Tablet / Desktop Sheet Adaptation (iPadOS / macOS Modal Sheet) --- */
+@media (min-width: 600px) {
+  .sheet {
+    align-items: center;
+    padding: 24px;
+  }
+
+  .sheet-panel {
+    max-width: 416px;
+    border-radius: 28px;
+    padding: 20px 24px 24px;
+    transform: translateY(18px) scale(0.96);
+    opacity: 0;
+    transition: transform 0.34s var(--ease-spring), opacity 0.24s ease;
+  }
+
+  .sheet.open .sheet-panel {
+    transform: translateY(0) scale(1);
+    opacity: 1;
+  }
+
+  .sheet-grabber {
+    display: none;
+  }
+
+  .sheet-dark {
+    border: 0.5px solid rgba(255, 255, 255, 0.16);
+  }
+}
+
+/* --- Reduced Motion --- */
+@media (prefers-reduced-motion: reduce) {
+  .app,
+  .segmented-control,
+  .segmented-thumb,
+  .view,
+  .viewfinder-wrap,
+  .viewfinder-check,
+  .check-mark,
+  .ring-progress,
+  .sheet-backdrop,
+  .sheet-panel {
+    transition: none;
+    animation: none;
+  }
+}
