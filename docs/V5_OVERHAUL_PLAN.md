@@ -278,3 +278,26 @@ All modulation colors are computed in linear light and strictly stay within the 
 * Liang, Chang & Chen, *Analysis and Compensation of Rolling Shutter Effect*, [IEEE TIP 2008](https://chiakailiang.org/papers/liang_tip08.pdf).
 
 * WebKit Bugzilla, *WebGL2 `readPixels` / `IOSurfaceClientLock` on iOS Metal backend*, [WebKit Bug 235002](https://bugs.webkit.org/show_bug.cgi?id=235002); MDN Web Docs: [`EXT_color_buffer_float`](https://developer.mozilla.org/en-US/docs/Web/API/EXT_color_buffer_float), [`EXT_float_blend`](https://developer.mozilla.org/en-US/docs/Web/API/EXT_float_blend), [`requestVideoFrameCallback`](https://developer.mozilla.org/en-US/docs/Web/API/HTMLVideoElement/requestVideoFrameCallback).
+
+## 7. Implementation Completion Status (v5.0 — `feat/v5-overhaul`)
+
+All five roadmap phases (Phase 0 – Phase 4) and their multi-track code audits have been implemented, verified (`npm test` 30/30 PASS, `tsc --noEmit && vite build` green), and committed on `feat/v5-overhaul`:
+
+| Phase | Implementation Commit | Audit Remediation Commit | Key Outcome |
+| :--- | :--- | :--- | :--- |
+| **Phase 0** | `ea03a63` | `c7cd86f` | Deterministic linear-light optical channel simulator & 8-preset benchmark harness |
+| **Phase 1** | `2e687b6` | `15609ad` | `RGBA16F` FBO, audited `MID`/`DEEP` pairs, 49,760-particle curl-noise caustics, luminance-only bloom |
+| **Phase 2** | `50ad993` | `ceff810` | Texture-backed GPU polar unwarp FBO + PBO/`fenceSync`, `rVFC`, Zero-GC Median+MAD+Tukey worker |
+| **Phase 3** | `dea606f` | `00ba418` | Halir & Flusser conic fit + Sampson IRLS, 2-stage projective homography, decoupled KF/PLL, bounded RS comp |
+| **Phase 4** | `c99679f` | `c603e85` | v5 wire header, 36-zone layout (`120×12` polar FBO), `100 ms` DBPSK, diagonal interleaving, `RS(32,22)`/`RS(48,34)` + GMD erasures + `CRC-24` + Chase-6 + `3+1` XOR parity |
+
+### Final Verified Benchmark Snapshot (`c603e85`, `QuickStart!` 3 Trials)
+
+- `clean_baseline`: **100%** / `0.93 s` (`0.0%` BER, `2.60` pilot SNR)
+- `handheld_realistic_30fps`: **100%** / `1.03 s` (`5.4%` BER, `2.71` pilot SNR)
+- `steep_tilt_30deg`: **100%** / `0.93 s` (`7.9%` BER, `2.28` pilot SNR)
+- `steep_tilt_35deg`: **100%** / `1.10 s` (`11.5%` BER, `2.37` pilot SNR)
+- `heavy_night_shift_awb`: **100%** / `0.93 s` (`1.4%` BER, `2.63` pilot SNR)
+- `indoor_dim_33ms_exposure`: **100%** / `0.93 s` (`9.4%` BER, `2.45` pilot SNR)
+- `soft_specular_glare` / `combined_stress_handheld` (22 px broad glare exceeding `RS(32,22)` `nsym = 10` erasure cap): `0%` / `TIMEOUT` (`26.7%` / `25.7%` BER)
+- 60 fps `66.7 ms` 16 B loopback: **PASS (`< 1.0 s`)**; 10-minute noise stress (6,000 soft slots): **0 false accepts**.
