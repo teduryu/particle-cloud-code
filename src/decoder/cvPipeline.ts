@@ -611,6 +611,8 @@ export class ParticleCloudDecoder {
 
   private lockedThetaRad = 0;
   private pilotLocked = false;
+  private rotJumpStreak = 0;
+  private rotJumpTargetRad = 0;
 
   constructor(slotDurationMs = DEFAULT_SLOT_DURATION_MS) {
     this.slotDurationMs = slotDurationMs;
@@ -645,6 +647,8 @@ export class ParticleCloudDecoder {
     this.softSlotHead = 0;
     this.lockedThetaRad = 0;
     this.pilotLocked = false;
+    this.rotJumpStreak = 0;
+    this.rotJumpTargetRad = 0;
     this.lastProcessedTimeMs = -Infinity;
     this.geomTracker.reset();
     this.pllTracker.reset();
@@ -701,8 +705,8 @@ export class ParticleCloudDecoder {
     const r0Max = RING_SPECS[0].rMax - 0.03;
     const r1Min = RING_SPECS[1].rMin + 0.03;
     const r1Max = RING_SPECS[1].rMax - 0.03;
-    const r2Min = RING_SPECS[2].rMin + 0.03;
-    const r2Max = RING_SPECS[2].rMax - 0.03;
+    const r2Min = RING_SPECS[2].rMin + 0.02;
+    const r2Max = RING_SPECS[2].rMax - 0.07;
     const binScale = PILOT_BINS / (2 * Math.PI);
 
     const bgLum = e.bgLum ?? 220;
@@ -762,9 +766,10 @@ export class ParticleCloudDecoder {
         // Reject unmodulated powdery background gaps so sparse outer-ring bins never lock onto white/gray bg
         if (evalPixelInkWeight(rC, gC, bC, bgR, bgG, bgB, bgLum, isDarkBg) <= 0) continue;
 
-        // Pure Bayer R+2G opponent-chroma axis (99.8-100% carrier energy, immune to Night Shift B-loss)
+        // 4:2:0-immune hybrid opponent-chroma + full-res luma carrier (matches glUnwarp.ts)
         const denom = Math.max(48, rC + gC + bC);
-        const chromaSig = (rC - gC) / denom;
+        const lumNorm = lum / 255;
+        const chromaSig = Math.max(-1, Math.min(1, (rC - gC) / denom - 0.55 * (lumNorm - 0.5)));
 
         const cnt = this.binValidCounts[flatBin];
         if (cnt < MAX_SAMPLES_PER_BIN) {
@@ -1310,6 +1315,8 @@ export class ParticleCloudDecoder {
     timeMs: number,
     appliedKOverride?: number
   ): Promise<FrameTelemetry> {
+    const prevFrameMs = this.lastProcessedTimeMs;
+    const frameDtMs = prevFrameMs > -1e8 ? Math.max(8, Math.min(80, timeMs - prevFrameMs)) : 33.33;
     this.lastProcessedTimeMs = timeMs;
     this.rsComp.observeFrameTime(timeMs);
 
@@ -1543,8 +1550,9 @@ export class ParticleCloudDecoder {
           const lockedK = this.geomTracker.updateProjK(appliedK, bestDeltaK, bestSnrForLock);
           ellipse.projK = lockedK;
           if (prevConf < 0.5 && Math.abs(lockedK) > 0.06) {
-            // Gently damp pre-rectification rotation EMA without zeroing on a zero-crossing frame
+            // Gently damp pre-rectification rotation EMA and arm immediate post-rectification snap
             for (let s = 0; s < PILOT_BINS; s++) this.rotationPowerEma[s] *= 0.35;
+            this.rotJumpStreak = 3;
           }
         }
       } else {
@@ -1581,7 +1589,8 @@ export class ParticleCloudDecoder {
     ellipse.trueCx = this.trueCtrOut[0];
     ellipse.trueCy = this.trueCtrOut[1];
 
-    const rotAlpha = 0.15;
+    // Frame-rate-invariant rotation power EMA (~200 ms time constant across 24-60 fps)
+    const rotAlpha = 1 - Math.exp(-frameDtMs / 200);
     const rotKeep = 1.0 - rotAlpha;
     for (let shift = 0; shift < PILOT_BINS; shift++) {
       const d = this.rawDots[shift];
@@ -1610,13 +1619,46 @@ export class ParticleCloudDecoder {
       Math.abs(denomP) > 1e-12 ? Math.max(-0.5, Math.min(0.5, (0.5 * (yL - yR)) / denomP)) : 0;
     const candidateTheta = (((bestShift + subBin + PILOT_BINS) % PILOT_BINS) / PILOT_BINS) * 2 * Math.PI;
 
-    this.poolBinsToZonesZeroGc(candidateTheta, bestDeltaK, cosPhi, sinPhi);
+    // Guard locked orientation against brief low-SNR noise jumps (>28°, e.g. 0° -> 94°/141° at SNR < 2.5)
+    // while allowing smooth fine convergence within ±28° and rapid re-lock on genuine rotation.
+    const JUMP_GUARD_RAD = (28 * Math.PI) / 180;
+    const rawDiff = candidateTheta - this.lockedThetaRad;
+    const dTheta = Math.abs((((rawDiff + Math.PI) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI) - Math.PI);
+    const lockedShift = Math.round((wrapAngle(this.lockedThetaRad) / (2 * Math.PI)) * PILOT_BINS) % PILOT_BINS;
+
+    let activeTheta = candidateTheta;
+    let jumpAccepted = false;
+    if (this.pilotLocked && dTheta > JUMP_GUARD_RAD) {
+      if (snr >= 2.50) {
+        const tgtDiff = candidateTheta - this.rotJumpTargetRad;
+        const dTgt = Math.abs((((tgtDiff + Math.PI) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI) - Math.PI);
+        if (this.rotJumpStreak > 0 && dTgt <= JUMP_GUARD_RAD) {
+          this.rotJumpStreak++;
+        } else {
+          this.rotJumpStreak = 1;
+          this.rotJumpTargetRad = candidateTheta;
+        }
+        if (this.rotJumpStreak >= 3) {
+          jumpAccepted = true;
+          this.lockedThetaRad = candidateTheta;
+          this.rotJumpStreak = 0;
+        } else {
+          activeTheta = this.lockedThetaRad;
+        }
+      } else {
+        this.rotJumpStreak = Math.max(0, this.rotJumpStreak - 1);
+        activeTheta = this.lockedThetaRad;
+      }
+    } else if (this.pilotLocked) {
+      this.rotJumpStreak = 0;
+    }
+
+    this.poolBinsToZonesZeroGc(activeTheta, bestDeltaK, cosPhi, sinPhi);
 
     // Direct coherent complex pilot phasor from 4*slotMs DFT:
-    // For square/raised-cosine pilot p(t) ≈ A*sin(ωt), re ≈ (A/2)sin(ωt), im ≈ -(A/2)cos(ωt),
-    // so atan2(re, -im) = ω*timeMs crosses integer multiples of π at exact slot boundaries!
-    const pllRe = -this.rawDotsIm[bestShift];
-    const pllIm = this.rawDotsRe[bestShift];
+    const pllShift = activeTheta === candidateTheta ? bestShift : lockedShift;
+    const pllRe = -this.rawDotsIm[pllShift];
+    const pllIm = this.rawDotsRe[pllShift];
     const pllMag = Math.hypot(pllRe, pllIm);
 
     // Decoupled 2-state phase-wrapped [φ, ω] PLL
@@ -1632,8 +1674,17 @@ export class ParticleCloudDecoder {
     );
 
     if (slotFired) {
-      this.lockedThetaRad = candidateTheta;
-      this.pilotLocked = true;
+      if (!this.pilotLocked) {
+        if (snr >= 1.55) {
+          this.lockedThetaRad = candidateTheta;
+          this.pilotLocked = true;
+          this.rotJumpStreak = 0;
+        }
+      } else if (dTheta <= JUMP_GUARD_RAD || jumpAccepted) {
+        if (snr >= 1.65) {
+          this.lockedThetaRad = activeTheta;
+        }
+      }
 
       // Update per-zone DC midpoint ONLY once per slot on genuine polarity flips (cancels +/-A identically)
       const flipThresh = Math.max(0.004, this.pilotAmpEma) * 0.85;

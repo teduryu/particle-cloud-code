@@ -64,9 +64,9 @@ void main() {
   float ringIdx = floor(rowF / 4.0);
   float subRow = (mod(rowF, 4.0) + 0.5) * 0.25; // 0.125, 0.375, 0.625, 0.875
 
-  // Ring radial bounds matching v5 zones.ts [0..0.36, 0.36..0.66, 0.66..0.96] (with 0.03 margin)
-  float rMin = ringIdx < 0.5 ? 0.08 : (ringIdx < 1.5 ? 0.39 : 0.69);
-  float rMax = ringIdx < 0.5 ? 0.33 : (ringIdx < 1.5 ? 0.63 : 0.93);
+  // Ring radial bounds matching v5 zones.ts [0..0.36, 0.36..0.66, 0.66..0.96] (Ring 2 trimmed to dense 0.69..0.91 core)
+  float rMin = ringIdx < 0.5 ? 0.08 : (ringIdx < 1.5 ? 0.39 : 0.68);
+  float rMax = ringIdx < 0.5 ? 0.33 : (ringIdx < 1.5 ? 0.63 : 0.89);
   float rBase = mix(rMin, rMax, subRow);
   float rStep = (rMax - rMin) * 0.25;
 
@@ -131,7 +131,8 @@ void main() {
       if (inkW <= 0.015) continue;
 
       float denom = max(0.188, rgb.r + rgb.g + rgb.b);
-      float tapSig = clamp((rgb.r - rgb.g) / denom, -1.0, 1.0);
+      // 4:2:0-immune hybrid opponent-chroma + full-res luma carrier (both move constructively on v5.2 blue pair)
+      float tapSig = clamp((rgb.r - rgb.g) / denom - 0.55 * (lum - 0.5), -1.0, 1.0);
       sigSum += tapSig * inkW;
       lumSum += lum * inkW;
       wSum += inkW;

@@ -8,7 +8,7 @@ import {
   DEFAULT_SLOT_DURATION_MS,
 } from '../core/modem.ts';
 import { EncodedMessage } from '../core/protocol.ts';
-import { TOTAL_ZONES } from '../core/zones.ts';
+import { PILOT_ANGLES_DEG, TOTAL_ZONES } from '../core/zones.ts';
 
 /**
  * Apple Quick Start-Authentic 3D Optical Sand-Stacking Renderer (v5.0 Phase 1)
@@ -359,7 +359,7 @@ void main() {
 
   // HDR Beer-Lambert optical coverage & caustic filament richness (exploits unclamped RGBA16F D > 1.0!)
   // Slightly fuller Light-mode coverage prevents lens PSF from diluting blue grains with white gaps
-  float covRate = uIsDark > 0.5 ? 3.85 : 4.85;
+  float covRate = uIsDark > 0.5 ? 3.85 : 5.40;
   float cov = 1.0 - exp(-covRate * D);
   float rich = smoothstep(0.16, 1.25, D);
   float crest = smoothstep(0.85, 2.20, D);
@@ -734,28 +734,44 @@ export class ParticleOrbRenderer {
       let baseAlpha: number;
       let baseSize: number;
 
-      if (u < 0.74) {
+      let pCosPhi = cosPhi;
+      let pSinPhi = sinPhi;
+      let pTheta = theta;
+
+      if (u < 0.70) {
         // Uniform-density interior mist floor (r3^0.40 ensures solid Ring 0 SNR with airy texture)
-        r3 = Math.pow(rand(), 0.40) * 0.96;
+        r3 = Math.pow(rand(), 0.40) * 0.94;
         const isGlint = rand() < 0.12;
-        baseSize = isGlint ? 1.70 + rand() * 0.50 : 1.15 + rand() * 0.90;
-        baseAlpha = isGlint ? 0.96 : 0.54 + rand() * 0.34;
+        baseSize = isGlint ? 1.70 + rand() * 0.50 : 1.18 + rand() * 0.90;
+        baseAlpha = isGlint ? 0.96 : 0.56 + rand() * 0.34;
       } else if (u < 0.86) {
-        // Ring-2 perimeter mist cushion (prevents bald patches on outer 18° sectors & pilots)
-        r3 = 0.70 + rand() * 0.26;
-        baseSize = 1.18 + rand() * 0.82;
-        baseAlpha = 0.58 + rand() * 0.32;
+        // Ring-2 perimeter mist cushion (16% of mist; eliminates white background gaps on outer 18° sectors)
+        r3 = 0.67 + rand() * 0.24;
+        pCosPhi = (2 * rand() - 1) * 0.58;
+        pSinPhi = Math.sqrt(Math.max(0, 1 - pCosPhi * pCosPhi));
+        baseSize = 1.24 + rand() * 0.82;
+        baseAlpha = 0.62 + rand() * 0.30;
+      } else if (u < 0.90) {
+        // Organic outer-pilot mist reinforcement (4% of mist smoothly around the 4 chiral pilots)
+        const pAngleDeg = PILOT_ANGLES_DEG[Math.floor(rand() * PILOT_ANGLES_DEG.length)];
+        const jitterRad = ((rand() - 0.5) * 22 * Math.PI) / 180;
+        pTheta = (pAngleDeg * Math.PI) / 180 + jitterRad;
+        pCosPhi = (2 * rand() - 1) * 0.42;
+        pSinPhi = Math.sqrt(Math.max(0, 1 - pCosPhi * pCosPhi));
+        r3 = 0.68 + rand() * 0.21;
+        baseSize = 1.24 + rand() * 0.78;
+        baseAlpha = 0.64 + rand() * 0.28;
       } else {
-        // Delicate windblown outer sand halo (0.90..1.16) — preserves powdery rim without inflating ellipse fit
+        // Delicate windblown outer sand halo (0.90..1.14) — preserves powdery rim without inflating ellipse fit
         const t = Math.pow(rand(), 1.75);
-        r3 = 0.90 + t * 0.26;
+        r3 = 0.90 + t * 0.24;
         baseSize = 0.75 + rand() * 0.75;
         baseAlpha = (1.0 - t * 0.88) * (0.16 + rand() * 0.30);
       }
 
-      aHomePos[pIdx * 3 + 0] = r3 * sinPhi * Math.cos(theta);
-      aHomePos[pIdx * 3 + 1] = r3 * sinPhi * Math.sin(theta);
-      aHomePos[pIdx * 3 + 2] = r3 * cosPhi;
+      aHomePos[pIdx * 3 + 0] = r3 * pSinPhi * Math.cos(pTheta);
+      aHomePos[pIdx * 3 + 1] = r3 * pSinPhi * Math.sin(pTheta);
+      aHomePos[pIdx * 3 + 2] = r3 * pCosPhi;
 
       aLife[pIdx * 4 + 0] = rand();
       aLife[pIdx * 4 + 1] = 6.5 + rand() * 4.8;
