@@ -1,4 +1,6 @@
 import {
+  COLOR_DEEP_BLUE_RGB,
+  COLOR_DEEP_CYAN_RGB,
   computeZoneModulation,
   DEFAULT_RAMP_MS,
   DEFAULT_SLOT_DURATION_MS,
@@ -328,16 +330,16 @@ function linearToSrgb(l: number): number {
   return LIN_TO_SRGB_LUT[(l * SRGB_LUT_SIZE + 0.5) | 0];
 }
 
-// Precomputed linear constants for v4.2 DEEP sand cores
+// Precomputed linear constants for v5.0 audited DEEP sand cores (synced with modem.ts)
 const DEEP_PLUS_LIN: readonly [number, number, number] = [
-  srgbToLinear(0x42 / 255),
-  srgbToLinear(0x76 / 255),
-  srgbToLinear(0xff / 255),
+  srgbToLinear(COLOR_DEEP_BLUE_RGB[0]),
+  srgbToLinear(COLOR_DEEP_BLUE_RGB[1]),
+  srgbToLinear(COLOR_DEEP_BLUE_RGB[2]),
 ];
 const DEEP_MINUS_LIN: readonly [number, number, number] = [
-  srgbToLinear(0x06 / 255),
-  srgbToLinear(0x7d / 255),
-  srgbToLinear(0xf4 / 255),
+  srgbToLinear(COLOR_DEEP_CYAN_RGB[0]),
+  srgbToLinear(COLOR_DEEP_CYAN_RGB[1]),
+  srgbToLinear(COLOR_DEEP_CYAN_RGB[2]),
 ];
 
 function gaussianRand(rng: () => number): number {

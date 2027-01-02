@@ -188,6 +188,7 @@ function drawDebugHud(
 }
 
 // --- TAB 2: WEBRTC CAMERA SCANNER ---
+const viewfinderWrap = document.getElementById('viewfinder-wrap') as HTMLDivElement;
 const scanVideo = document.getElementById('scan-video') as HTMLVideoElement;
 const scanOverlay = document.getElementById('scan-overlay') as HTMLCanvasElement;
 const scanOverlayCtx = scanOverlay.getContext('2d')!;
@@ -257,6 +258,8 @@ function updateScanUi(tel: FrameTelemetry) {
 
   if (tel.assembler.complete && tel.assembler.text !== null) {
     lastDecodedText = tel.assembler.text;
+    viewfinderWrap.classList.remove('locking');
+    viewfinderWrap.classList.add('done');
     scanStatusBadge.textContent = '復号完了';
     scanStatusBadge.className = 'status-badge done';
     scanHint.textContent = '読み取り完了！';
@@ -271,10 +274,13 @@ function updateScanUi(tel: FrameTelemetry) {
       btnOpenUrl.classList.add('disabled');
     }
   } else if (tel.ellipse.tiltWarning) {
+    viewfinderWrap.classList.remove('locking', 'done');
     scanStatusBadge.textContent = '傾き注意';
     scanStatusBadge.className = 'status-badge';
     scanHint.textContent = '画面に対してもう少し正面に近づけてください';
   } else if (tel.pilotLocked) {
+    viewfinderWrap.classList.remove('done');
+    viewfinderWrap.classList.add('locking');
     scanStatusBadge.textContent = '受信中';
     scanStatusBadge.className = 'status-badge locked';
     scanHint.textContent =
@@ -282,6 +288,7 @@ function updateScanUi(tel: FrameTelemetry) {
         ? `受信中 (${tel.assembler.receivedCount}/${tel.assembler.totalBlocks}) — そのまま動かさずにお待ちください`
         : 'パイロットロック完了 — 復号中...';
   } else if (tel.ellipse.valid) {
+    viewfinderWrap.classList.remove('locking', 'done');
     scanStatusBadge.textContent = 'クラウド検出';
     scanStatusBadge.className = 'status-badge';
     scanHint.textContent = 'パイロット同期中...（距離 20〜30cm）';
@@ -360,6 +367,7 @@ function stopCamera() {
   scanWorker = null;
   btnStartScan.disabled = false;
   btnStopScan.disabled = true;
+  viewfinderWrap.classList.remove('locking', 'done');
   scanStatusBadge.textContent = '停止';
   scanStatusBadge.className = 'status-badge';
 }
@@ -368,6 +376,7 @@ btnStopScan.addEventListener('click', stopCamera);
 
 btnResetScan.addEventListener('click', () => {
   scanWorker?.postMessage({ type: 'reset' });
+  viewfinderWrap.classList.remove('locking', 'done');
   scanProgressArc.style.strokeDashoffset = '641';
   scanBlockPills.innerHTML = '';
   scanOutput.textContent = 'ここに読み取ったテキストが表示されます';

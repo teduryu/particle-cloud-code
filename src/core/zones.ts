@@ -7,8 +7,8 @@
  * - Ring 2 (Outer): r in [0.68, 0.96], 12 sectors (30 deg) -> 12 data zones
  *
  * Total: 28 zones = 4 invisible chiral pilot beacons + 24 data zones (3 bytes / slot).
- * Pilot sectors on Ring 1: indices [0, 1, 3, 7] -> angles [0°, 30°, 90°, 210°].
- * Cyclic angular gaps: 30°, 60°, 120°, 150° -> strictly chiral & unique across 0..360°.
+ * Pilot sectors on Ring 1: indices [0, 2, 4, 7] -> angles [0°, 60°, 120°, 210°].
+ * Cyclic angular gaps: 60°, 60°, 90°, 150° -> strictly chiral, non-adjacent & unique across 0..360°.
  */
 
 export interface PolarZone {

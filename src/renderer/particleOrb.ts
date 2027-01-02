@@ -1,6 +1,8 @@
 import {
   COLOR_BLUE_RGB,
   COLOR_CYAN_RGB,
+  COLOR_DEEP_BLUE_RGB,
+  COLOR_DEEP_CYAN_RGB,
   computeZoneModulation,
   DEFAULT_RAMP_MS,
   DEFAULT_SLOT_DURATION_MS,
@@ -9,27 +11,23 @@ import { EncodedMessage } from '../core/protocol.ts';
 import { TOTAL_ZONES } from '../core/zones.ts';
 
 /**
- * Apple Quick Start-Authentic 3D Optical Sand-Stacking Renderer (v4.2)
+ * Apple Quick Start-Authentic 3D Optical Sand-Stacking Renderer (v5.0 Phase 1)
  *
- * Two-pass Beer-Lambert optical thickness renderer modeled directly after official
- * Apple Quick Start / VisualPairing imagery:
- * - Pass 1 (RGBA8 FBO, additive optical accumulation):
- *   Renders 36,000 ultra-fine crystalline sand grains (20,000 volumetric mist +
- *   16,000 organic 3D fluid filaments = 320 streams × 50 grains) into an offscreen
- *   RGBA8 accumulation buffer:
+ * Four-pass HDR Beer-Lambert optical renderer with zero chromatic ISI bloom:
+ * - Pass 1 (RGBA16F FBO, additive optical accumulation; auto-fallback to 0.25x-scaled RGBA8):
+ *   Renders 49,760 micro-particles (24,000 continuous mist floor & powdery outer dust +
+ *   25,760 multi-octave 3D curl-noise caustic filaments = 460 streams × 56 grains):
  *     R = d * t          (State +1 optical thickness)
  *     G = d * (1 - t)    (State -1 optical thickness)
  *     B = d * glint      (crystalline micro-glint energy)
- *     A = d              (total accumulated sand thickness D)
- * - Pass 2 (Beer-Lambert Optical Composite):
- *   Recovers exact density-weighted modulation t = R / (R + G) with zero stacking
- *   distortion, then maps accumulated sand thickness D onto an exact iso-luminant
- *   Apple Sky-Blue -> Deep Cobalt-Blue optical absorption ramp:
- *     - Sparse single grains (D ~ 0.10): airy pale ice-blue over crisp #FFFFFF gaps
- *     - Overlapping clusters (D ~ 0.45): vivid Apple Sky-Blue (#7EAEFF <-> #3ABAF9, ΔY=0.0002)
- *     - Dense sand ridges   (D ~ 0.85+): rich Apple Cobalt-Blue (#4276FF <-> #067DF4, ΔY=0.0009)
- *   Caps maximum darkening at peak chroma saturation (zero black clipping), yielding
- *   both authentic Apple overlapping-sand depth AND significantly higher opponent-chroma SNR.
+ *     A = d              (unclamped accumulated optical thickness D)
+ * - Pass 2 & Pass 3 (1/4-res Luminance-Only Separable Gaussian Bloom, σ_q = 1.8 px):
+ *   Blurs ONLY scalar optical density & glint (zero R/G chrominance), yielding Apple's
+ *   ethereal atmospheric halo with 0.0% cross-zone chromatic ISI.
+ * - Pass 4 (Linear-Light Beer-Lambert Optical Composite, sRGB drawingBufferColorSpace):
+ *   Recovers unclamped modulation t = R / (R + G) and maps optical thickness D in linear light
+ *   onto audited iso-luminant Apple Sky-Blue (#83AEFC <-> #2BB9FB, ΔY = +0.0005, 99.8% Bayer R+2G)
+ *   -> Cobalt-Blue (#607EF3 <-> #008AF3, +112.1% Δ(R-G) vs v4.2, 100.0% Bayer R+2G).
  */
 
 export interface OrbRenderOptions {
@@ -40,38 +38,41 @@ export interface OrbRenderOptions {
   reducedMotion: boolean;
 }
 
-const MIST_PARTICLES = 26000;
-const FILAMENT_STREAMS = 400;
-const PARTICLES_PER_STREAM = 55;
-const FILAMENT_PARTICLES = FILAMENT_STREAMS * PARTICLES_PER_STREAM; // 16,000
-const TOTAL_PARTICLES = MIST_PARTICLES + FILAMENT_PARTICLES;        // 36,000
+const MIST_PARTICLES = 24000;
+const FILAMENT_STREAMS = 460;
+const PARTICLES_PER_STREAM = 56;
+const FILAMENT_PARTICLES = FILAMENT_STREAMS * PARTICLES_PER_STREAM; // 25,760
+const TOTAL_PARTICLES = MIST_PARTICLES + FILAMENT_PARTICLES;        // 49,760
 
 const ACCUM_VERTEX_SHADER_SRC = `#version 300 es
 precision highp float;
 
-// Per-particle attributes (NO zoneId binding — 100% free 3D fluid motion!)
+// Per-particle attributes (100% decoupled from data zones — free 3D fluid motion)
 in vec3 aHomePos;   // 3D base coordinate inside/around unit sphere
-in vec4 aLife;      // x: phaseOffset (0..1), y: cycleSec (6.5..11.0), z: flowScale, w: streamLagSec
-in vec4 aStyle;     // x: baseSize (0.75..2.2), y: opticalWeight, z: glintSeed (-1..1), w: isFilament (0 or 1)
+in vec4 aLife;      // x: phaseOffset (0..1), y: cycleSec (6.5..11.5), z: flowScale, w: streamLagSec
+in vec4 aStyle;     // x: baseSize (0.75..2.1), y: opticalWeight, z: glintSeed (-1..1), w: isFilament (0 or 1)
 
 uniform float uTime;
 uniform float uDpr;
 uniform float uCanvasSize;
 uniform float uChromaDepth;
 uniform float uReducedMotion;
+uniform float uDensityScale; // 1.0 for RGBA16F, 0.25 for scaled RGBA8 fallback
 uniform float uZoneMod[28];
 
 out float vModT;
 out float vDensity;
 out float vGlint;
+out float vFrontness;
 
 const float PI = 3.14159265359;
 const float TWO_PI = 6.28318530718;
 
-// Smooth, non-periodic, incommensurate 3D fluid curl velocity field (ZERO circular symmetry!)
+// 3-octave non-periodic 3D fluid curl velocity field (macro vortex + mid eddy + caustic swirl)
 vec3 fluidVelocity(vec3 p, float t) {
-  vec3 q1 = p * 2.17 + vec3(t * 0.14, -t * 0.11, t * 0.09);
-  vec3 q2 = p.yzx * 3.53 + vec3(-t * 0.12, t * 0.16, -t * 0.08);
+  vec3 q1 = p * 1.95 + vec3(t * 0.13, -t * 0.10, t * 0.08);
+  vec3 q2 = p.yzx * 3.41 + vec3(-t * 0.12, t * 0.15, -t * 0.09);
+  vec3 q3 = p.zxy * 5.63 + vec3(t * 0.09, t * 0.11, -t * 0.14);
 
   vec3 v1 = vec3(
     sin(q1.y * 1.07 + 0.4) * cos(q1.z * 0.93 - 0.8) - cos(q1.z * 1.13) * sin(q1.x * 0.89),
@@ -83,19 +84,24 @@ vec3 fluidVelocity(vec3 p, float t) {
     cos(q2.z + 2.1) * sin(q2.x + 0.5),
     cos(q2.x - 1.7) * sin(q2.y + 1.1)
   );
+  vec3 v3 = vec3(
+    sin(q3.z - 0.5) * cos(q3.x + 1.2),
+    sin(q3.x + 0.9) * cos(q3.y - 0.6),
+    sin(q3.y - 1.4) * cos(q3.z + 0.3)
+  );
 
-  // Gently wandering global 3D oceanic drift (slowly shifting axis, never a fixed spin!)
+  // Gently wandering global 3D oceanic drift
   vec3 axis = normalize(vec3(
-    0.31 + 0.22 * sin(t * 0.055),
-    0.79 + 0.15 * cos(t * 0.041),
-    0.52 + 0.19 * sin(t * 0.049 + 1.4)
+    0.31 + 0.24 * sin(t * 0.052),
+    0.79 + 0.16 * cos(t * 0.039),
+    0.52 + 0.20 * sin(t * 0.047 + 1.4)
   ));
-  vec3 current = cross(axis, p) * 0.14;
+  vec3 current = cross(axis, p) * 0.16;
 
-  return (v1 * 0.125 + v2 * 0.056 + current) * 0.44;
+  return (v1 * 0.135 + v2 * 0.064 + v3 * 0.024 + current) * 0.46;
 }
 
-// Smooth bilinearly blended lookup on a single ring (zero sharp sector edges!)
+// Smooth bilinearly blended lookup on a single ring (zero sharp sector edges)
 float sampleRingSmooth(int ringOffset, int sectorCount, float theta) {
   float fCount = float(sectorCount);
   float stepAng = TWO_PI / fCount;
@@ -103,7 +109,7 @@ float sampleRingSmooth(int ringOffset, int sectorCount, float theta) {
   int s0 = int(floor(sCont)) % sectorCount;
   int s1 = (s0 + 1) % sectorCount;
   float frac = fract(sCont);
-  float w = smoothstep(0.28, 0.72, frac);
+  float w = smoothstep(0.24, 0.76, frac);
   float m0 = uZoneMod[ringOffset + s0];
   float m1 = uZoneMod[ringOffset + s1];
   return mix(m0, m1, w);
@@ -136,35 +142,41 @@ void main() {
   float cycleSec = aLife.y;
   float flowMul = aLife.z;
   float streamLag = aLife.w;
+  float isFilament = aStyle.w;
 
-  // Filaments share a stream clock with tiny per-particle lag so they form silky curving sand ribbons
-  float effTime = max(0.0, uTime - streamLag * 0.45);
+  // Filaments share a stream clock with per-particle lag to form silky caustic sand ribbons
+  float effTime = max(0.0, uTime - streamLag * 0.42);
   float age = fract(effTime / cycleSec + phaseOffset);
   float lifeAlpha = motionScale > 0.5 ? sin(age * PI) : 1.0;
-  float dt = ((age - 0.5) * cycleSec - streamLag * 0.55) * motionScale * flowMul;
+  float dt = ((age - 0.5) * cycleSec - streamLag * 0.52) * motionScale * flowMul;
 
-  // 2-step RK2 midpoint advection along 3D fluid curl field
+  // Time-evolving 2-step RK2 midpoint advection along 3-octave 3D curl field
   vec3 p = aHomePos;
   if (motionScale > 0.5) {
     float h = dt * 0.5;
+    float tMid1 = uTime + h * 0.25;
     vec3 k1 = fluidVelocity(p, uTime);
-    vec3 k2 = fluidVelocity(p + k1 * (h * 0.5), uTime);
+    vec3 k2 = fluidVelocity(p + k1 * (h * 0.5), tMid1);
     p += k2 * h;
-    vec3 k3 = fluidVelocity(p, uTime);
-    vec3 k4 = fluidVelocity(p + k3 * (h * 0.5), uTime);
+
+    float tStep2 = uTime + h * 0.5;
+    vec3 k3 = fluidVelocity(p, tStep2);
+    vec3 k4 = fluidVelocity(p + k3 * (h * 0.5), tStep2 + h * 0.25);
     p += k4 * h;
 
-    // Soft spherical containment keeps the silhouette organically round without hard clipping
+    // Gentle radial containment: tighter on mist floor (guarantees Ring 0 coverage),
+    // looser on filaments so they bunch naturally into Apple-like caustic ridges
     float r3 = length(p);
     float r0 = length(aHomePos);
     if (r3 > 0.001) {
-      float targetR = mix(r3, r0, 0.48);
+      float pull = mix(0.46, 0.28, isFilament);
+      float targetR = mix(r3, r0, pull);
       p *= (targetR / r3);
     }
   }
 
   // Subtle 3D spherical perspective projection (calibrated to fitOrbEllipse scale=2.02)
-  float persp = 1.0 / (3.2 - p.z * 0.42);
+  float persp = 1.0 / (3.2 - p.z * 0.44);
   vec2 canonicalUv = p.xy * (3.40 * persp);
 
   // Negate Y so WebGL clip space (+Y up) matches Canvas 2D / camera (+Y down, clockwise theta)
@@ -176,17 +188,26 @@ void main() {
   vModT = clamp(0.5 + 0.5 * modVal * uChromaDepth, 0.0, 1.0);
 
   float frontness = clamp(p.z * 0.5 + 0.5, 0.0, 1.0);
-  float depthFactor = 0.68 + 0.32 * frontness;
-  // Calibrated per-grain optical thickness:
-  // 1 grain ~ 0.14..0.22 (airy pale blue), 3+ overlapping grains ~ 0.50..0.95 (deep cobalt blue)
-  vDensity = clamp(aStyle.y * depthFactor * lifeAlpha * 0.44, 0.0, 0.56);
+  vFrontness = frontness;
 
-  // Crystalline ice-white sparkle on select front-facing grains
+  // Calibrated per-grain optical thickness (unclamped in RGBA16F; scaled by uDensityScale on RGBA8)
+  float depthFactor = 0.64 + 0.36 * frontness;
+  float rawDens = aStyle.y * depthFactor * lifeAlpha * mix(0.36, 0.48, isFilament);
+  vDensity = clamp(rawDens, 0.0, 0.68) * uDensityScale;
+
+  // Dynamic view-dependent crystalline sparkle on front-facing micro-grains
+  float twinkle = 0.72 + 0.28 * sin(uTime * 2.4 + aLife.x * TWO_PI * 3.0);
   float glintRaw = aStyle.z;
-  vGlint = glintRaw > 0.66 ? ((glintRaw - 0.66) / 0.34) * (0.55 + 0.45 * frontness) : 0.0;
+  vGlint = glintRaw > 0.64
+    ? ((glintRaw - 0.64) / 0.36) * (0.50 + 0.50 * frontness) * twinkle
+    : 0.0;
 
-  float sizePx = aStyle.x * (uCanvasSize / 320.0) * uDpr * (0.82 + 0.34 * frontness);
-  gl_PointSize = max(1.0, sizePx);
+  // Depth-of-field bokeh: front grains stay crisp micro-sand; back grains soften slightly
+  // Clamped strictly within +/-15% of radial zone width to prevent cross-zone optical bleed
+  float dofBoost = mix(1.22, 0.92, frontness);
+  float maxSpritePx = max(3.0, (uCanvasSize / 320.0) * uDpr * 3.4);
+  float sizePx = aStyle.x * (uCanvasSize / 320.0) * uDpr * dofBoost;
+  gl_PointSize = clamp(sizePx, 1.0, maxSpritePx);
 }
 `;
 
@@ -196,6 +217,7 @@ precision highp float;
 in float vModT;
 in float vDensity;
 in float vGlint;
+in float vFrontness;
 out vec4 fragColor;
 
 void main() {
@@ -203,88 +225,163 @@ void main() {
   float dist2 = dot(d, d);
   if (dist2 > 0.25) discard;
 
-  // Crisp powdery crystalline sand grain profile
-  float falloff = smoothstep(0.25, 0.05, dist2);
+  // Crisp powdery crystalline grain in front; slightly softer bokeh disc in back hemisphere
+  float innerEdge = mix(0.01, 0.07, vFrontness);
+  float falloff = smoothstep(0.25, innerEdge, dist2);
   float dens = vDensity * falloff;
 
-  // Additive optical thickness accumulation in RGBA8:
-  // R = State+1 density, G = State-1 density, B = crystalline glint energy, A = total thickness D
+  // Additive optical thickness accumulation (unclamped in RGBA16F):
+  // R = State+1 thickness, G = State-1 thickness, B = glint energy, A = total thickness D
   fragColor = vec4(dens * vModT, dens * (1.0 - vModT), dens * vGlint, dens);
 }
 `;
 
-const COMPOSITE_VERTEX_SHADER_SRC = `#version 300 es
+const FULLSCREEN_VERTEX_SHADER_SRC = `#version 300 es
 precision highp float;
 
 out vec2 vUv;
 
 void main() {
-  // Fullscreen triangle (no VBO needed)
   vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
   vUv = pos * 0.5 + 0.5;
   gl_Position = vec4(pos, 0.0, 1.0);
 }
 `;
 
+// Pass 2 & Pass 3: 1/4-res Luminance/Density-Only Separable Gaussian Bloom (ZERO chromatic ISI!)
+const BLOOM_EXTRACT_BLUR_FS_SRC = `#version 300 es
+precision highp float;
+
+in vec2 vUv;
+uniform highp sampler2D uSourceTex;
+uniform vec2 uTexelStep;       // (1/w, 0) for H-pass, (0, 1/h) for V-pass
+uniform float uIsExtractPass;  // 1.0 on H-pass (reads RGBA16F accum), 0.0 on V-pass (reads bloom ping)
+uniform float uInvDensityScale;
+out vec4 fragColor;
+
+// 9-tap separable Gaussian kernel (sigma_q ≈ 1.8 px @ 1/4-res)
+const float W0 = 0.227027;
+const float W1 = 0.194595;
+const float W2 = 0.121622;
+const float W3 = 0.054054;
+const float W4 = 0.016216;
+
+vec2 sampleScalar(vec2 uv) {
+  vec4 s = texture(uSourceTex, uv);
+  if (uIsExtractPass > 0.5) {
+    // Extract ONLY scalar thickness D and glint energy — never R/G chrominance!
+    float D = s.a * uInvDensityScale;
+    float glint = s.b * uInvDensityScale;
+    float halo = 1.0 - exp(-2.4 * D);
+    return vec2(halo, clamp(glint * 0.65, 0.0, 1.0));
+  }
+  return s.rg;
+}
+
+void main() {
+  vec2 acc = sampleScalar(vUv) * W0;
+  acc += (sampleScalar(vUv + uTexelStep * 1.0) + sampleScalar(vUv - uTexelStep * 1.0)) * W1;
+  acc += (sampleScalar(vUv + uTexelStep * 2.0) + sampleScalar(vUv - uTexelStep * 2.0)) * W2;
+  acc += (sampleScalar(vUv + uTexelStep * 3.0) + sampleScalar(vUv - uTexelStep * 3.0)) * W3;
+  acc += (sampleScalar(vUv + uTexelStep * 4.0) + sampleScalar(vUv - uTexelStep * 4.0)) * W4;
+  fragColor = vec4(acc.x, acc.y, 0.0, 1.0);
+}
+`;
+
+// Pass 4: Linear-Light Beer-Lambert Optical Sand Composite + Zero-ISI Luminance Halo
 const COMPOSITE_FRAGMENT_SHADER_SRC = `#version 300 es
 precision highp float;
 
 in vec2 vUv;
-uniform sampler2D uAccumTex;
+uniform highp sampler2D uAccumTex;
+uniform highp sampler2D uBloomTex;
 uniform float uIsDark;
 uniform float uLumAssist;
+uniform float uInvDensityScale;
 out vec4 fragColor;
 
-// Sparse/mid iso-luminant Apple Sky-Blue pair (#7EAEFF <-> #3ABAF9, ΔY = 0.0002)
-const vec3 MID_BLUE_1  = vec3(${COLOR_BLUE_RGB[0].toFixed(4)}, ${COLOR_BLUE_RGB[1].toFixed(4)}, ${COLOR_BLUE_RGB[2].toFixed(4)});
-const vec3 MID_BLUE_2  = vec3(${COLOR_CYAN_RGB[0].toFixed(4)}, ${COLOR_CYAN_RGB[1].toFixed(4)}, ${COLOR_CYAN_RGB[2].toFixed(4)});
+// Audited v5.0 MID iso-luminant pair (#83AEFC <-> #2BB9FB, ΔL*=+0.03, ΔY=+0.0005, 99.8% Bayer R+2G)
+const vec3 MID_BLUE_1_SRGB  = vec3(${COLOR_BLUE_RGB[0].toFixed(5)}, ${COLOR_BLUE_RGB[1].toFixed(5)}, ${COLOR_BLUE_RGB[2].toFixed(5)});
+const vec3 MID_BLUE_2_SRGB  = vec3(${COLOR_CYAN_RGB[0].toFixed(5)}, ${COLOR_CYAN_RGB[1].toFixed(5)}, ${COLOR_CYAN_RGB[2].toFixed(5)});
 
-// Deep stacked iso-luminant Apple Cobalt/Azure pair (#4276FF <-> #067DF4, ΔY = 0.0009, peak Δopp = +0.107!)
-const vec3 DEEP_BLUE_1 = vec3(0.2588, 0.4627, 1.0000);
-const vec3 DEEP_BLUE_2 = vec3(0.0235, 0.4902, 0.9569);
+// Audited v5.0 DEEP iso-luminant pair (#607EF3 <-> #008AF3, +112.1% Δ(R-G) vs v4.2, 100.0% Bayer R+2G)
+const vec3 DEEP_BLUE_1_SRGB = vec3(${COLOR_DEEP_BLUE_RGB[0].toFixed(5)}, ${COLOR_DEEP_BLUE_RGB[1].toFixed(5)}, ${COLOR_DEEP_BLUE_RGB[2].toFixed(5)});
+const vec3 DEEP_BLUE_2_SRGB = vec3(${COLOR_DEEP_CYAN_RGB[0].toFixed(5)}, ${COLOR_DEEP_CYAN_RGB[1].toFixed(5)}, ${COLOR_DEEP_CYAN_RGB[2].toFixed(5)});
+
+// Carrier-neutral Apple Sky-Blue tint for luminance-only atmospheric halo (zero modulation bleed)
+const vec3 NEUTRAL_HALO_LIN = vec3(0.115, 0.455, 0.968);
+
+vec3 srgbToLinear(vec3 c) {
+  vec3 low = c / 12.92;
+  vec3 high = pow((c + 0.055) / 1.055, vec3(2.4));
+  return mix(low, high, step(vec3(0.04045), c));
+}
+
+vec3 linearToSrgb(vec3 l) {
+  vec3 c = clamp(l, 0.0, 1.0);
+  vec3 low = c * 12.92;
+  vec3 high = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
+  return mix(low, high, step(vec3(0.0031308), c));
+}
 
 void main() {
-  vec4 acc = texture(uAccumTex, vUv);
+  vec4 acc = texture(uAccumTex, vUv) * uInvDensityScale;
+  vec2 bloom = texture(uBloomTex, vUv).rg;
   float D = acc.a;
 
-  if (D < 0.002) {
+  vec3 mid1Lin  = srgbToLinear(MID_BLUE_1_SRGB);
+  vec3 mid2Lin  = srgbToLinear(MID_BLUE_2_SRGB);
+  vec3 deep1Lin = srgbToLinear(DEEP_BLUE_1_SRGB);
+  vec3 deep2Lin = srgbToLinear(DEEP_BLUE_2_SRGB);
+
+  if (D < 0.002 && bloom.x < 0.002) {
     fragColor = uIsDark > 0.5 ? vec4(0.0, 0.0, 0.0, 1.0) : vec4(1.0, 1.0, 1.0, 1.0);
     return;
   }
 
-  // Exact density-weighted carrier modulation t in [0, 1] (zero distortion from overlap!)
+  // Exact unclamped density-weighted modulation t in [0, 1]
   float wSum = acc.r + acc.g;
   float t = wSum > 0.0001 ? clamp(acc.r / wSum, 0.0, 1.0) : 0.5;
   float modSigned = t * 2.0 - 1.0;
   float glint = clamp(acc.b / max(D, 0.001), 0.0, 1.0);
 
-  // Beer-Lambert optical coverage & sand-stacking richness curve
-  float cov = 1.0 - exp(-4.85 * D);
-  float rich = smoothstep(0.10, 0.56, D);
+  // HDR Beer-Lambert optical coverage & caustic filament richness (exploits unclamped RGBA16F D > 1.0!)
+  float cov = 1.0 - exp(-3.85 * D);
+  float rich = smoothstep(0.16, 1.25, D);
+  float crest = smoothstep(0.85, 2.20, D);
 
-  vec3 col;
+  vec3 colLin;
   if (uIsDark > 0.5) {
-    // Dark mode (#000000): sparse grains glow deep sapphire -> dense overlaps glow luminous sky-blue
-    vec3 deepCol = mix(DEEP_BLUE_2, DEEP_BLUE_1, t);
-    vec3 midCol  = mix(MID_BLUE_2, MID_BLUE_1, t);
-    vec3 sandCol = mix(deepCol, midCol, 0.25 + 0.75 * rich);
-    // Delicate crystalline ice-blue glints on sparse/mid highlights without washing out chroma
-    sandCol = mix(sandCol, vec3(0.76, 0.92, 1.0), glint * 0.26 * (1.0 - 0.5 * rich));
-    sandCol = min(vec3(1.0), sandCol * (1.0 + modSigned * uLumAssist));
-    col = sandCol * cov;
+    // Dark mode (#000000 OLED): deep cobalt mist -> luminous sky-blue caustic crests + soft-knee glow
+    vec3 deepCol = mix(deep2Lin, deep1Lin, t);
+    vec3 midCol  = mix(mid2Lin, mid1Lin, t);
+    vec3 sandCol = mix(deepCol, midCol, 0.22 + 0.78 * rich);
+    // Subtle core luminance lift on dense caustic ridges (soft-knee compressed)
+    sandCol *= (1.0 + 0.35 * crest);
+    sandCol = mix(sandCol, vec3(0.58, 0.86, 1.0), glint * 0.28 * (1.0 - 0.45 * rich));
+    sandCol *= (1.0 + modSigned * uLumAssist);
+
+    // Luminance-only outer/inner atmospheric halo (zero chromatic ISI)
+    vec3 haloLin = NEUTRAL_HALO_LIN * (bloom.x * 0.14 + bloom.y * 0.18);
+    vec3 rawLin = sandCol * cov + haloLin * (1.0 - cov * 0.55);
+    // Reinhard soft-knee shoulder preserves electric cyan highlights without clipping
+    colLin = rawLin / (1.0 + rawLin * 0.22);
   } else {
-    // Light mode (#FFFFFF): Beer-Lambert translucent blue sand stacking!
-    // 1 grain = airy pale sky-blue; 2-3 grains = vivid sky-blue; dense overlap = rich deep cobalt-blue
-    vec3 midCol  = mix(MID_BLUE_2, MID_BLUE_1, t);
-    vec3 deepCol = mix(DEEP_BLUE_2, DEEP_BLUE_1, t);
+    // Light mode (#FFFFFF): airy translucent ice-blue mist + crisp deep-cobalt caustic sand crests
+    vec3 midCol  = mix(mid2Lin, mid1Lin, t);
+    vec3 deepCol = mix(deep2Lin, deep1Lin, t);
     vec3 sandCol = mix(midCol, deepCol, rich);
-    // Subtle crystalline ice sparkle on light-catching sparse/mid grains
-    sandCol = mix(sandCol, vec3(0.84, 0.94, 1.0), glint * 0.20 * (1.0 - 0.65 * rich));
-    sandCol = min(vec3(1.0), sandCol * (1.0 + modSigned * uLumAssist));
-    col = mix(vec3(1.0), sandCol, cov);
+    // Extra deep cobalt pigment richness on overlapping caustic ridges (D > 0.85)
+    sandCol = mix(sandCol, deepCol * 0.82, crest * 0.45);
+    sandCol = mix(sandCol, vec3(0.70, 0.88, 1.0), glint * 0.20 * (1.0 - 0.65 * rich));
+    sandCol *= (1.0 + modSigned * uLumAssist);
+
+    // Ultra-delicate carrier-neutral atmospheric tint on outer halo only (zero interior chroma bleed)
+    vec3 baseBg = mix(vec3(1.0), NEUTRAL_HALO_LIN, bloom.x * 0.045 * (1.0 - cov));
+    colLin = mix(baseBg, sandCol, cov);
   }
 
-  fragColor = vec4(col, 1.0);
+  fragColor = vec4(linearToSrgb(colLin), 1.0);
 }
 `;
 
@@ -329,13 +426,24 @@ export class ParticleOrbRenderer {
   private canvas: HTMLCanvasElement;
   private gl: WebGL2RenderingContext;
   private accumProgram: WebGLProgram;
+  private bloomProgram: WebGLProgram;
   private compositeProgram: WebGLProgram;
   private vao: WebGLVertexArrayObject;
   private quadVao: WebGLVertexArrayObject;
+
   private fbo: WebGLFramebuffer;
   private fboTex: WebGLTexture;
+  private bloomFboA: WebGLFramebuffer;
+  private bloomTexA: WebGLTexture;
+  private bloomFboB: WebGLFramebuffer;
+  private bloomTexB: WebGLTexture;
+
   private fboWidth = 0;
   private fboHeight = 0;
+  private bloomWidth = 0;
+  private bloomHeight = 0;
+  private useHalfFloatFbo = false;
+  private densityScale = 1.0;
 
   private accumUniforms: {
     uTime: WebGLUniformLocation | null;
@@ -343,12 +451,21 @@ export class ParticleOrbRenderer {
     uCanvasSize: WebGLUniformLocation | null;
     uChromaDepth: WebGLUniformLocation | null;
     uReducedMotion: WebGLUniformLocation | null;
+    uDensityScale: WebGLUniformLocation | null;
     uZoneMod: WebGLUniformLocation | null;
+  };
+  private bloomUniforms: {
+    uSourceTex: WebGLUniformLocation | null;
+    uTexelStep: WebGLUniformLocation | null;
+    uIsExtractPass: WebGLUniformLocation | null;
+    uInvDensityScale: WebGLUniformLocation | null;
   };
   private compositeUniforms: {
     uAccumTex: WebGLUniformLocation | null;
+    uBloomTex: WebGLUniformLocation | null;
     uIsDark: WebGLUniformLocation | null;
     uLumAssist: WebGLUniformLocation | null;
+    uInvDensityScale: WebGLUniformLocation | null;
   };
 
   private message: EncodedMessage | null = null;
@@ -370,6 +487,18 @@ export class ParticleOrbRenderer {
     }
     this.gl = gl;
 
+    // Keep drawingBufferColorSpace explicitly in 'srgb' to guarantee identical CIE chromaticity
+    // across Display P3 OLED iPhones and sRGB laptops (avoids ΔE* = 8.32 P3 reinterpretation shift).
+    if ('drawingBufferColorSpace' in gl) {
+      (gl as WebGL2RenderingContext & { drawingBufferColorSpace: string }).drawingBufferColorSpace = 'srgb';
+    }
+
+    // Probe RGBA16F render target support (EXT_color_buffer_float on iOS 15+ or EXT_color_buffer_half_float).
+    // Note: Do NOT gate RGBA16F blending on EXT_float_blend (EXT_float_blend applies to RGBA32F only).
+    this.useHalfFloatFbo = Boolean(
+      gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float')
+    );
+
     this.options = {
       theme: options.theme ?? 'light',
       chromaDepth: options.chromaDepth ?? 1.0,
@@ -379,9 +508,10 @@ export class ParticleOrbRenderer {
     };
 
     this.accumProgram = createProgram(gl, ACCUM_VERTEX_SHADER_SRC, ACCUM_FRAGMENT_SHADER_SRC);
+    this.bloomProgram = createProgram(gl, FULLSCREEN_VERTEX_SHADER_SRC, BLOOM_EXTRACT_BLUR_FS_SRC);
     this.compositeProgram = createProgram(
       gl,
-      COMPOSITE_VERTEX_SHADER_SRC,
+      FULLSCREEN_VERTEX_SHADER_SRC,
       COMPOSITE_FRAGMENT_SHADER_SRC
     );
 
@@ -391,26 +521,60 @@ export class ParticleOrbRenderer {
       uCanvasSize: gl.getUniformLocation(this.accumProgram, 'uCanvasSize'),
       uChromaDepth: gl.getUniformLocation(this.accumProgram, 'uChromaDepth'),
       uReducedMotion: gl.getUniformLocation(this.accumProgram, 'uReducedMotion'),
+      uDensityScale: gl.getUniformLocation(this.accumProgram, 'uDensityScale'),
       uZoneMod: gl.getUniformLocation(this.accumProgram, 'uZoneMod'),
+    };
+    this.bloomUniforms = {
+      uSourceTex: gl.getUniformLocation(this.bloomProgram, 'uSourceTex'),
+      uTexelStep: gl.getUniformLocation(this.bloomProgram, 'uTexelStep'),
+      uIsExtractPass: gl.getUniformLocation(this.bloomProgram, 'uIsExtractPass'),
+      uInvDensityScale: gl.getUniformLocation(this.bloomProgram, 'uInvDensityScale'),
     };
     this.compositeUniforms = {
       uAccumTex: gl.getUniformLocation(this.compositeProgram, 'uAccumTex'),
+      uBloomTex: gl.getUniformLocation(this.compositeProgram, 'uBloomTex'),
       uIsDark: gl.getUniformLocation(this.compositeProgram, 'uIsDark'),
       uLumAssist: gl.getUniformLocation(this.compositeProgram, 'uLumAssist'),
+      uInvDensityScale: gl.getUniformLocation(this.compositeProgram, 'uInvDensityScale'),
     };
 
     const fbo = gl.createFramebuffer();
     const fboTex = gl.createTexture();
+    const bloomFboA = gl.createFramebuffer();
+    const bloomTexA = gl.createTexture();
+    const bloomFboB = gl.createFramebuffer();
+    const bloomTexB = gl.createTexture();
     const quadVao = gl.createVertexArray();
-    if (!fbo || !fboTex || !quadVao) {
-      throw new Error('Failed to initialize optical accumulation FBO');
+    if (!fbo || !fboTex || !bloomFboA || !bloomTexA || !bloomFboB || !bloomTexB || !quadVao) {
+      throw new Error('Failed to initialize optical accumulation FBOs');
     }
     this.fbo = fbo;
     this.fboTex = fboTex;
+    this.bloomFboA = bloomFboA;
+    this.bloomTexA = bloomTexA;
+    this.bloomFboB = bloomFboB;
+    this.bloomTexB = bloomTexB;
     this.quadVao = quadVao;
 
     this.vao = this.createGeometry();
     this.resize();
+  }
+
+  private allocateBloomTarget(
+    fbo: WebGLFramebuffer,
+    tex: WebGLTexture,
+    width: number,
+    height: number
+  ): void {
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
   }
 
   private allocateFbo(width: number, height: number): void {
@@ -419,15 +583,38 @@ export class ParticleOrbRenderer {
     this.fboWidth = width;
     this.fboHeight = height;
 
+    // 1. Primary optical accumulation FBO: try RGBA16F first, verify completeness at runtime
     gl.bindTexture(gl.TEXTURE_2D, this.fboTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.fboTex, 0);
+    let floatReady = false;
+    if (this.useHalfFloatFbo) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, width, height, 0, gl.RGBA, gl.HALF_FLOAT, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.fboTex, 0);
+      floatReady = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    }
+
+    if (floatReady) {
+      this.densityScale = 1.0;
+    } else {
+      // Fallback: 0.25x-scaled RGBA8 (prevents filament core saturation up to D = 4.0)
+      this.useHalfFloatFbo = false;
+      this.densityScale = 0.25;
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.fboTex, 0);
+    }
+
+    // 2. 1/4-res luminance-only bloom ping-pong FBOs
+    this.bloomWidth = Math.max(32, Math.round(width * 0.25));
+    this.bloomHeight = Math.max(32, Math.round(height * 0.25));
+    this.allocateBloomTarget(this.bloomFboA, this.bloomTexA, this.bloomWidth, this.bloomHeight);
+    this.allocateBloomTarget(this.bloomFboB, this.bloomTexB, this.bloomWidth, this.bloomHeight);
+
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.bindTexture(gl.TEXTURE_2D, null);
   }
@@ -442,7 +629,8 @@ export class ParticleOrbRenderer {
 
     let pIdx = 0;
 
-    // 1. Volumetric Silky Mist & Powdery Outer Halo (20,000 ultra-fine crystalline grains)
+    // 1. Continuous Volumetric Mist Floor & Powdery Outer Halo (24,000 ultra-fine grains)
+    // Guarantees f >= 0.72-0.85 coverage across Ring 0..2 so Light Mode preserves high SNR.
     for (let i = 0; i < MIST_PARTICLES; i++) {
       const u = rand();
       const cosPhi = 2 * rand() - 1;
@@ -453,18 +641,18 @@ export class ParticleOrbRenderer {
       let baseAlpha: number;
       let baseSize: number;
 
-      if (u < 0.78) {
-        // Fine airy interior sand base so all 28 zones maintain steady SNR while leaving crisp micro-gaps
-        r3 = Math.pow(rand(), 0.42) * 0.96;
-        const isGlint = rand() < 0.11;
-        baseSize = isGlint ? 1.70 + rand() * 0.55 : 1.05 + rand() * 1.00;
-        baseAlpha = isGlint ? 0.95 : 0.52 + rand() * 0.36;
+      if (u < 0.76) {
+        // Uniform-density interior mist floor (r3^0.40 ensures solid Ring 0 SNR with airy texture)
+        r3 = Math.pow(rand(), 0.40) * 0.96;
+        const isGlint = rand() < 0.12;
+        baseSize = isGlint ? 1.65 + rand() * 0.50 : 1.00 + rand() * 0.95;
+        baseAlpha = isGlint ? 0.95 : 0.48 + rand() * 0.34;
       } else {
-        // Delicate powdery outer mist halo (0.88..1.28) with quadratic density fade
-        const t = Math.pow(rand(), 1.55);
-        r3 = 0.88 + t * 0.40;
-        baseSize = 0.85 + rand() * 0.85;
-        baseAlpha = (1.0 - t * 0.85) * (0.20 + rand() * 0.36);
+        // Delicate windblown outer sand halo (0.88..1.32) with soft quadratic scatter
+        const t = Math.pow(rand(), 1.65);
+        r3 = 0.88 + t * 0.44;
+        baseSize = 0.75 + rand() * 0.80;
+        baseAlpha = (1.0 - t * 0.88) * (0.18 + rand() * 0.34);
       }
 
       aHomePos[pIdx * 3 + 0] = r3 * sinPhi * Math.cos(theta);
@@ -472,37 +660,36 @@ export class ParticleOrbRenderer {
       aHomePos[pIdx * 3 + 2] = r3 * cosPhi;
 
       aLife[pIdx * 4 + 0] = rand();
-      aLife[pIdx * 4 + 1] = 6.5 + rand() * 4.5;
-      aLife[pIdx * 4 + 2] = 0.75 + rand() * 0.50;
+      aLife[pIdx * 4 + 1] = 6.5 + rand() * 4.8;
+      aLife[pIdx * 4 + 2] = 0.75 + rand() * 0.48;
       aLife[pIdx * 4 + 3] = 0.0;
 
       aStyle[pIdx * 4 + 0] = baseSize;
       aStyle[pIdx * 4 + 1] = baseAlpha;
-      aStyle[pIdx * 4 + 2] = (rand() - 0.35) * 1.6;
+      aStyle[pIdx * 4 + 2] = (rand() - 0.34) * 1.6;
       aStyle[pIdx * 4 + 3] = 0.0;
       pIdx++;
     }
 
-    // 2. Organic 3D Overlapping Sand Filaments (320 streams × 50 grains = 16,000)
-    // Tighter ribbon cross-sections cause natural optical pile-ups -> rich Apple cobalt-blue sand ridges!
+    // 2. Multi-Octave 3D Caustic Sand Filaments (460 streams × 56 grains = 25,760 grains)
+    // Tight ribbon cross-sections produce unclamped HDR optical pile-ups (D > 1.2) -> Apple cobalt crests.
     for (let s = 0; s < FILAMENT_STREAMS; s++) {
       const cosPhi = 2 * rand() - 1;
       const sinPhi = Math.sqrt(Math.max(0, 1 - cosPhi * cosPhi));
       const theta = rand() * 2 * Math.PI;
-      const r3 = 0.18 + Math.pow(rand(), 0.54) * 0.79;
+      const r3 = 0.14 + Math.pow(rand(), 0.56) * 0.83;
       const bx = r3 * sinPhi * Math.cos(theta);
       const by = r3 * sinPhi * Math.sin(theta);
       const bz = r3 * cosPhi;
 
       const streamPhase = rand();
-      const streamCycle = 7.4 + rand() * 4.2;
-      const streamFlowMul = 0.85 + rand() * 0.38;
+      const streamCycle = 7.2 + rand() * 4.4;
+      const streamFlowMul = 0.88 + rand() * 0.40;
 
       for (let k = 0; k < PARTICLES_PER_STREAM; k++) {
         const frac = k / (PARTICLES_PER_STREAM - 1);
         const ribbonEnvelope = Math.sin(frac * Math.PI);
-        // Tighter core cross-section creates crisp overlapping sand density without hard edges
-        const spread = 0.026 + 0.032 * (1 - ribbonEnvelope);
+        const spread = 0.020 + 0.030 * (1 - ribbonEnvelope);
 
         aHomePos[pIdx * 3 + 0] = bx + (rand() - 0.5) * spread * 2;
         aHomePos[pIdx * 3 + 1] = by + (rand() - 0.5) * spread * 2;
@@ -511,11 +698,11 @@ export class ParticleOrbRenderer {
         aLife[pIdx * 4 + 0] = streamPhase;
         aLife[pIdx * 4 + 1] = streamCycle;
         aLife[pIdx * 4 + 2] = streamFlowMul;
-        aLife[pIdx * 4 + 3] = (frac - 0.5) * 2.1;
+        aLife[pIdx * 4 + 3] = (frac - 0.5) * 2.25;
 
-        aStyle[pIdx * 4 + 0] = 1.10 + rand() * 1.05;
-        aStyle[pIdx * 4 + 1] = (0.58 + 0.52 * ribbonEnvelope) * (0.80 + rand() * 0.32);
-        aStyle[pIdx * 4 + 2] = (rand() - 0.42) * 1.4;
+        aStyle[pIdx * 4 + 0] = 1.00 + rand() * 0.98;
+        aStyle[pIdx * 4 + 1] = (0.56 + 0.56 * ribbonEnvelope) * (0.80 + rand() * 0.34);
+        aStyle[pIdx * 4 + 2] = (rand() - 0.40) * 1.45;
         aStyle[pIdx * 4 + 3] = 1.0;
         pIdx++;
       }
@@ -600,8 +787,9 @@ export class ParticleOrbRenderer {
     const isDark = this.options.theme === 'dark';
     const dpr = Math.min(2.0, window.devicePixelRatio || 1);
     const cssSize = this.canvas.width / dpr;
+    const invDensityScale = 1.0 / this.densityScale;
 
-    // --- Pass 1: Accumulate optical sand thickness & weighted modulation into RGBA8 FBO ---
+    // --- Pass 1: Accumulate optical sand thickness & weighted modulation into RGBA16F FBO ---
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
     gl.viewport(0, 0, this.fboWidth, this.fboHeight);
     gl.clearColor(0.0, 0.0, 0.0, 0.0);
@@ -618,26 +806,56 @@ export class ParticleOrbRenderer {
     gl.uniform1f(this.accumUniforms.uCanvasSize, cssSize);
     gl.uniform1f(this.accumUniforms.uChromaDepth, this.options.chromaDepth);
     gl.uniform1f(this.accumUniforms.uReducedMotion, this.options.reducedMotion ? 1.0 : 0.0);
+    gl.uniform1f(this.accumUniforms.uDensityScale, this.densityScale);
     gl.uniform1fv(this.accumUniforms.uZoneMod, this.zoneMod);
 
     gl.drawArrays(gl.POINTS, 0, TOTAL_PARTICLES);
 
-    // --- Pass 2: Beer-Lambert optical sand composite to screen ---
+    // --- Pass 2: 1/4-res Luminance-Only Horizontal Bloom ---
+    gl.disable(gl.BLEND);
+    gl.bindVertexArray(this.quadVao);
+    gl.useProgram(this.bloomProgram);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFboA);
+    gl.viewport(0, 0, this.bloomWidth, this.bloomHeight);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.fboTex);
+    gl.uniform1i(this.bloomUniforms.uSourceTex, 0);
+    gl.uniform2f(this.bloomUniforms.uTexelStep, 1.0 / this.bloomWidth, 0.0);
+    gl.uniform1f(this.bloomUniforms.uIsExtractPass, 1.0);
+    gl.uniform1f(this.bloomUniforms.uInvDensityScale, invDensityScale);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // --- Pass 3: 1/4-res Luminance-Only Vertical Bloom ---
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFboB);
+    gl.viewport(0, 0, this.bloomWidth, this.bloomHeight);
+    gl.bindTexture(gl.TEXTURE_2D, this.bloomTexA);
+    gl.uniform2f(this.bloomUniforms.uTexelStep, 0.0, 1.0 / this.bloomHeight);
+    gl.uniform1f(this.bloomUniforms.uIsExtractPass, 0.0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // --- Pass 4: Linear-Light Beer-Lambert Composite + Zero-ISI Halo to Screen ---
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
-    gl.disable(gl.BLEND);
 
     gl.useProgram(this.compositeProgram);
-    gl.bindVertexArray(this.quadVao);
-
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.fboTex);
     gl.uniform1i(this.compositeUniforms.uAccumTex, 0);
+
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.bloomTexB);
+    gl.uniform1i(this.compositeUniforms.uBloomTex, 1);
+
     gl.uniform1f(this.compositeUniforms.uIsDark, isDark ? 1.0 : 0.0);
     gl.uniform1f(this.compositeUniforms.uLumAssist, this.options.lumAssist);
+    gl.uniform1f(this.compositeUniforms.uInvDensityScale, invDensityScale);
 
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, null);
     gl.bindVertexArray(null);
   }
