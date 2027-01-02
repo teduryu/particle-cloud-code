@@ -1,6 +1,6 @@
 import { DEFAULT_SLOT_DURATION_MS } from './core/modem.ts';
 import { EncodedMessage, encodeMessage } from './core/protocol.ts';
-import { FrameTelemetry, ParticleCloudDecoder, ROI_SIZE } from './decoder/cvPipeline.ts';
+import { FrameTelemetry, ParticleCloudDecoder, RingDiagStats, ROI_SIZE } from './decoder/cvPipeline.ts';
 import { ParticleOrbRenderer } from './renderer/particleOrb.ts';
 import { synthesizeCameraFrame } from './simulator/opticalChannel.ts';
 import { CameraScannerController, CameraStreamInfo, ScannerFrameMeta } from './ui/cameraScanner.ts';
@@ -296,6 +296,9 @@ let lastMeta: ScannerFrameMeta | null = null;
 let lastStreamInfo: CameraStreamInfo | null = null;
 
 const telemetryHistory: TelemetrySample[] = [];
+const slotRingHistory: RingDiagStats[][] = [];
+const MAX_SLOT_RING_HISTORY = 30;
+let lastSlotRingStats: RingDiagStats[] | null = null;
 const eventLogs: string[] = [];
 
 function appendLog(msg: string): void {
@@ -317,6 +320,8 @@ function resetScanDiagnostics(): void {
   lastTelemetry = null;
   lastMeta = null;
   telemetryHistory.length = 0;
+  slotRingHistory.length = 0;
+  lastSlotRingStats = null;
   drawTelemetrySparkline(chartSparklineCtx, chartSparkline.width, chartSparkline.height, telemetryHistory);
   drawPilotRingProfile(chartPilotRingCtx, chartPilotRing.width, chartPilotRing.height, new Float32Array(0), 0, false);
   drawZoneDiffBars(chartZoneBarsCtx, chartZoneBars.width, chartZoneBars.height, new Float32Array(0));
@@ -358,6 +363,18 @@ function buildDiagnosticSnapshot() {
         circularStdDevDeg(lockedRots) !== null ? Number(circularStdDevDeg(lockedRots)!.toFixed(2)) : null,
       timeToFirstLockMs: firstLockMs !== null ? Math.round(firstLockMs) : null,
       timeToDecodeMs: decodeCompleteMs !== null ? Math.round(decodeCompleteMs) : null,
+      ringSummary:
+        slotRingHistory.length > 0
+          ? [0, 1, 2].map((rIdx) => ({
+              ring: rIdx,
+              zones: slotRingHistory[slotRingHistory.length - 1][rIdx].zones,
+              slotsSampled: slotRingHistory.length,
+              meanAbsLlr: Number(avg(slotRingHistory.map((s) => s[rIdx].meanAbsLlr)).toFixed(4)),
+              meanDiffMag: Number(avg(slotRingHistory.map((s) => s[rIdx].meanDiffMag)).toFixed(4)),
+              meanValidRatio: Number(avg(slotRingHistory.map((s) => s[rIdx].meanValidRatio)).toFixed(3)),
+              onesRatio: Number(avg(slotRingHistory.map((s) => s[rIdx].onesRatio)).toFixed(3)),
+            }))
+          : null,
     },
     latestTelemetry: lastTelemetry
       ? {
@@ -368,6 +385,14 @@ function buildDiagnosticSnapshot() {
           slotFired: lastTelemetry.slotFired,
           pilotAmp: lastTelemetry.pilotAmp !== undefined ? Number(lastTelemetry.pilotAmp.toFixed(4)) : null,
           onesRatio: lastTelemetry.onesRatio !== undefined ? Number(lastTelemetry.onesRatio.toFixed(3)) : null,
+          ringStats: (lastSlotRingStats ?? lastTelemetry.ringStats)?.map((r) => ({
+            ring: r.ring,
+            zones: r.zones,
+            meanAbsLlr: Number(r.meanAbsLlr.toFixed(4)),
+            meanDiffMag: Number(r.meanDiffMag.toFixed(4)),
+            meanValidRatio: Number(r.meanValidRatio.toFixed(3)),
+            onesRatio: Number(r.onesRatio.toFixed(3)),
+          })) ?? null,
           assembler: lastTelemetry.assembler,
         }
       : null,
@@ -388,6 +413,14 @@ function buildDiagnosticSnapshot() {
 
 function updateScanDiagnosticsUi(tel: FrameTelemetry, meta: ScannerFrameMeta): void {
   lastTelemetry = tel;
+  if (tel.slotFired && tel.ringStats && tel.ringStats.length === 3) {
+    const snap = tel.ringStats.map((r) => ({ ...r }));
+    lastSlotRingStats = snap;
+    if (tel.pilotLocked) {
+      slotRingHistory.push(snap);
+      if (slotRingHistory.length > MAX_SLOT_RING_HISTORY) slotRingHistory.shift();
+    }
+  }
   lastMeta = meta;
 
   const now = performance.now();
@@ -795,6 +828,14 @@ btnCopySimJson.addEventListener('click', () => {
           pilotLocked: simLastTel.pilotLocked,
           pilotAmp: simLastTel.pilotAmp !== undefined ? Number(simLastTel.pilotAmp.toFixed(4)) : null,
           onesRatio: simLastTel.onesRatio !== undefined ? Number(simLastTel.onesRatio.toFixed(3)) : null,
+          ringStats: simLastTel.ringStats?.map((r) => ({
+            ring: r.ring,
+            zones: r.zones,
+            meanAbsLlr: Number(r.meanAbsLlr.toFixed(4)),
+            meanDiffMag: Number(r.meanDiffMag.toFixed(4)),
+            meanValidRatio: Number(r.meanValidRatio.toFixed(3)),
+            onesRatio: Number(r.onesRatio.toFixed(3)),
+          })) ?? null,
           assembler: simLastTel.assembler,
         }
       : null,
