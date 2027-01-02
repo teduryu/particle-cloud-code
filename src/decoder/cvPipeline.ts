@@ -108,6 +108,7 @@ const rimValid = new Uint8Array(RIM_RAYS);
 const hfOutScratch = new Float64Array(HF_OUT_LEN);
 const PROJ_GRID_DELTAS = [-0.30, -0.25, -0.20, -0.15, -0.10, -0.05, 0.0, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30] as const;
 const PROJ_REFINE_DELTAS = [-0.03, 0.0, 0.03] as const;
+const LAG_JITTER_DELTAS = [0, -1, 1] as const;
 
 function insertionSortInPlace(arr: Float32Array, n: number): void {
   for (let i = 1; i < n; i++) {
@@ -461,7 +462,7 @@ export function fitOrbEllipse(rgba: Uint8ClampedArray, size = ROI_SIZE): OrbElli
     b,
     phi,
     aspectRatio,
-    tiltWarning: aspectRatio < 0.78,
+    tiltWarning: aspectRatio < 0.72,
     inkStrength: sumW / ((size * size) / 4),
     bgLum,
     bgR,
@@ -639,6 +640,8 @@ export class ParticleCloudDecoder {
   private invalidEllipseStreak = 0;
   private lockAcquireStreak = 0;
   private lockAcquireThetaRad = 0;
+  private tiltWarnStreak = 0;
+  private hasPriorLock = false;
   private lowSnrStreak = 0;
   private rotDisagreeStreak = 0;
 
@@ -681,6 +684,9 @@ export class ParticleCloudDecoder {
     this.rotJumpTargetRad = 0;
     this.invalidEllipseStreak = 0;
     this.lockAcquireStreak = 0;
+    this.lockAcquireThetaRad = 0;
+    this.tiltWarnStreak = 0;
+    this.hasPriorLock = false;
     this.lowSnrStreak = 0;
     this.rotDisagreeStreak = 0;
     this.lastProcessedTimeMs = -Infinity;
@@ -1166,8 +1172,7 @@ export class ParticleCloudDecoder {
     this.lockAcquireStreak = 0;
     this.lowSnrStreak = 0;
     this.rotDisagreeStreak = 0;
-    this.softSlotHead = 0;
-    this.softSlotCount = 0;
+    this.tiltWarnStreak = 0;
     this.prevZoneDiffs.fill(0);
     this.pllTracker.resetCrossing();
     if (this.invalidEllipseStreak >= 2) {
@@ -1182,6 +1187,9 @@ export class ParticleCloudDecoder {
       this.ringOnesEma.fill(0.5);
       this.ringOnesSlots.fill(0);
       this.ringActiveCounts.fill(0);
+      this.softSlotHead = 0;
+      this.softSlotCount = 0;
+      this.hasPriorLock = false;
     }
   }
 
@@ -1452,22 +1460,26 @@ export class ParticleCloudDecoder {
     // Defer initial pilot/projK acquisition while severely tilted or cropped (AR < 0.72),
     // e.g. partial orb slivers while raising the phone, keeping signal buffers clean until framed.
     if (!this.pilotLocked && ellipse.tiltWarning) {
-      this.frameHead = 0;
-      this.frameCount = 0;
-      this.rotationPowerEma.fill(0);
-      this.projGridEma.fill(0);
-      this.pilotDcInitialized = false;
-      this.zoneExtInit.fill(0);
-      this.ringAmpInit.fill(0);
-      this.ringBiasScale.fill(1);
-      this.ringOnesEma.fill(0.5);
-      this.ringOnesSlots.fill(0);
-      this.ringActiveCounts.fill(0);
-      this.prevZoneDiffs.fill(0);
-      this.softSlotHead = 0;
-      this.softSlotCount = 0;
+      this.tiltWarnStreak++;
       this.lockAcquireStreak = 0;
-      this.pllTracker.resetCrossing();
+      if (this.tiltWarnStreak >= 3) {
+        this.frameHead = 0;
+        this.frameCount = 0;
+        this.rotationPowerEma.fill(0);
+        this.projGridEma.fill(0);
+        this.pilotDcInitialized = false;
+        this.zoneExtInit.fill(0);
+        this.ringAmpInit.fill(0);
+        this.ringBiasScale.fill(1);
+        this.ringOnesEma.fill(0.5);
+        this.ringOnesSlots.fill(0);
+        this.ringActiveCounts.fill(0);
+        this.prevZoneDiffs.fill(0);
+        this.softSlotHead = 0;
+        this.softSlotCount = 0;
+        this.hasPriorLock = false;
+        this.pllTracker.resetCrossing();
+      }
       return {
         ellipse,
         rotationDeg: (wrapAngle(this.lockedThetaRad) * 180) / Math.PI,
@@ -1481,6 +1493,8 @@ export class ParticleCloudDecoder {
         pilotRingDiff: this.emptyPilot,
       };
     }
+
+    if (!ellipse.tiltWarning) this.tiltWarnStreak = 0;
 
     const keepWindowMs = this.slotDurationMs * 4.25;
     while (this.frameCount > 0 && timeMs - this.framePool[this.frameHead].timeMs > keepWindowMs) {
@@ -1712,10 +1726,10 @@ export class ParticleCloudDecoder {
           const prevConf = this.geomTracker.getProjKConfidence();
           const lockedK = this.geomTracker.updateProjK(appliedK, bestDeltaK, bestSnrForLock);
           ellipse.projK = lockedK;
-          if (prevConf < 0.5 && Math.abs(lockedK) > 0.06) {
-            // Gently damp pre-rectification rotation EMA and arm immediate post-rectification snap
+          if (prevConf < 0.5 && this.geomTracker.getProjKConfidence() >= 0.5 && Math.abs(lockedK) > 0.06) {
+            // Damp pre-rectification rotation EMA only upon confirmed Stage-B lock transition
             for (let s = 0; s < PILOT_BINS; s++) this.rotationPowerEma[s] *= 0.35;
-            this.rotJumpStreak = 3;
+            if (this.pilotLocked) this.rotJumpStreak = 3;
           }
         }
       } else {
@@ -1902,15 +1916,23 @@ export class ParticleCloudDecoder {
               this.lockAcquireThetaRad = candidateTheta;
             }
             if (this.lockAcquireStreak >= requiredStreak) {
+              const relockDiff = candidateTheta - this.lockedThetaRad;
+              const dRelock = Math.abs(
+                ((((relockDiff + Math.PI) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI)) - Math.PI
+              );
+              const sameOrientation = this.hasPriorLock && dRelock <= ACQ_CONSISTENCY_RAD;
               this.lockedThetaRad = candidateTheta;
               this.pilotLocked = true;
+              this.hasPriorLock = true;
               this.lockAcquireStreak = 0;
               this.rotJumpStreak = 0;
               this.lowSnrStreak = 0;
               this.rotDisagreeStreak = 0;
-              // Flush any pre-lock or wrong-angle slots so soft combining starts clean
-              this.softSlotHead = 0;
-              this.softSlotCount = 0;
+              // Flush soft-slot history unless re-locking at the exact same orientation after a 1-frame blip
+              if (!sameOrientation) {
+                this.softSlotHead = 0;
+                this.softSlotCount = 0;
+              }
             }
           } else {
             this.lockAcquireStreak = 0;
@@ -1935,6 +1957,7 @@ export class ParticleCloudDecoder {
             this.prevZoneDiffs.fill(0);
             this.softSlotHead = 0;
             this.softSlotCount = 0;
+            this.hasPriorLock = false;
             for (let s = 0; s < PILOT_BINS; s++) this.rotationPowerEma[s] *= 0.25;
           }
         } else {
@@ -2078,49 +2101,80 @@ export class ParticleCloudDecoder {
               st.totalBlocks > 0
                 ? (st.totalBlocks + parityBlocks) * S
                 : unlockedPeriods[p];
-            for (const slip of [0, -1, 1]) {
-              const period = basePeriod + slip;
-              if (period < S || n < period + S) continue;
+            if (basePeriod < S || n < basePeriod + S - 1) continue;
 
-              // Seed avgBuf with pass 0 (current window) weighted by per-slot SNR × validity
-              avgBuf.fill(0);
-              for (let s = 0; s < S; s++) {
-                const curIdx = (this.softSlotHead + n - S + s) % MAX_SOFT_SLOT_RING;
-                const curVec = this.softSlotPool[curIdx];
-                const curW = this.softSlotWeights[curIdx];
-                const base = s * DATA_ZONES;
-                for (let b = 0; b < DATA_ZONES; b++) avgBuf[base + b] = curVec[b] * curW;
+            // Seed avgBuf with pass 0 (current window) weighted by per-slot SNR × validity
+            // and compute current-window L2 norm once for normalized cosine-similarity gating.
+            avgBuf.fill(0);
+            let curNorm2 = 0;
+            for (let s = 0; s < S; s++) {
+              const curIdx = (this.softSlotHead + n - S + s) % MAX_SOFT_SLOT_RING;
+              const curVec = this.softSlotPool[curIdx];
+              const curW = this.softSlotWeights[curIdx];
+              const base = s * DATA_ZONES;
+              for (let b = 0; b < DATA_ZONES; b++) {
+                const v = curVec[b];
+                curNorm2 += v * v;
+                avgBuf[base + b] = v * curW;
               }
+            }
+            if (curNorm2 <= 1e-9) continue;
 
-              // Per-pass correlation gating (dot > 0) for ALL slips (including slip === 0):
-              // prevents shaky/uncorrelated passes from poisoning clean passes and skips dead windows.
-              let combinedPasses = 1;
-              for (let passIdx = 1; passIdx < 5; passIdx++) {
-                const lagBase = n - S - passIdx * period;
-                if (lagBase < 0) break;
+            // Chained per-pass local lag jitter ({0, -1, +1}) with normalized cosine-similarity gating
+            // (cosSim >= 0.18) and quality weighting: tracks both one-off slips and cumulative ±1/pass drift
+            // in a single RS decode call per period (3x fewer softSlotPool decodes) without poisoning clean passes.
+            let combinedPasses = 1;
+            let lagAnchor = n - S;
+            for (let passIdx = 1; passIdx < 5; passIdx++) {
+              const nominalLag = lagAnchor - basePeriod;
+              if (nominalLag + 1 < 0) break;
+
+              let bestLag = -1;
+              let bestCos = 0.18;
+              for (let di = 0; di < LAG_JITTER_DELTAS.length; di++) {
+                const delta = LAG_JITTER_DELTAS[di];
+                const candLag = nominalLag + delta;
+                if (candLag < 0 || candLag + S > lagAnchor) continue;
                 let dot = 0;
+                let lagNorm2 = 0;
                 for (let s = 0; s < S; s++) {
                   const curVec = this.softSlotPool[(this.softSlotHead + n - S + s) % MAX_SOFT_SLOT_RING];
-                  const lagVec = this.softSlotPool[(this.softSlotHead + lagBase + s) % MAX_SOFT_SLOT_RING];
-                  for (let b = 0; b < DATA_ZONES; b++) dot += curVec[b] * lagVec[b];
+                  const lagVec = this.softSlotPool[(this.softSlotHead + candLag + s) % MAX_SOFT_SLOT_RING];
+                  for (let b = 0; b < DATA_ZONES; b++) {
+                    const lv = lagVec[b];
+                    dot += curVec[b] * lv;
+                    lagNorm2 += lv * lv;
+                  }
                 }
-                if (dot <= 0) continue;
-                for (let s = 0; s < S; s++) {
-                  const lagIdx = (this.softSlotHead + lagBase + s) % MAX_SOFT_SLOT_RING;
-                  const lagVec = this.softSlotPool[lagIdx];
-                  const lagW = this.softSlotWeights[lagIdx];
-                  const base = s * DATA_ZONES;
-                  for (let b = 0; b < DATA_ZONES; b++) avgBuf[base + b] += lagVec[b] * lagW;
+                if (dot <= 0 || lagNorm2 <= 1e-9) continue;
+                const cosSim = dot / Math.sqrt(curNorm2 * lagNorm2);
+                if (bestLag < 0 ? cosSim >= bestCos : cosSim > bestCos) {
+                  bestCos = cosSim;
+                  bestLag = candLag;
                 }
-                combinedPasses++;
               }
 
-              if (combinedPasses < 2) continue;
-              const ok = await this.assembler.tryDecodeSoftWindow(avgBuf, prof, this.pilotLocked);
-              if (ok) {
-                combinedOk = true;
-                break;
+              if (bestLag < 0) {
+                lagAnchor = nominalLag;
+                continue;
               }
+              lagAnchor = bestLag;
+              const qualScale = Math.min(1.0, bestCos / 0.50);
+              for (let s = 0; s < S; s++) {
+                const lagIdx = (this.softSlotHead + bestLag + s) % MAX_SOFT_SLOT_RING;
+                const lagVec = this.softSlotPool[lagIdx];
+                const lagW = this.softSlotWeights[lagIdx] * qualScale;
+                const base = s * DATA_ZONES;
+                for (let b = 0; b < DATA_ZONES; b++) avgBuf[base + b] += lagVec[b] * lagW;
+              }
+              combinedPasses++;
+            }
+
+            if (combinedPasses < 2) continue;
+            const ok = await this.assembler.tryDecodeSoftWindow(avgBuf, prof, this.pilotLocked);
+            if (ok) {
+              combinedOk = true;
+              break;
             }
           }
         }

@@ -53,6 +53,7 @@ export class GeometryKalmanTracker {
   private projKCandidate = 0;
   private projKConfirmStreak = 0;
   private lowSnrProjStreak = 0;
+  private tiltWarnActive = false;
 
   // Preallocated output ellipse (zero-GC hot path)
   private readonly outEllipse: OrbEllipse = {
@@ -89,6 +90,7 @@ export class GeometryKalmanTracker {
     this.projKCandidate = 0;
     this.projKConfirmStreak = 0;
     this.lowSnrProjStreak = 0;
+    this.tiltWarnActive = false;
   }
 
   getProjK(): number {
@@ -108,7 +110,8 @@ export class GeometryKalmanTracker {
     out.b = this.b;
     out.phi = this.phi;
     out.aspectRatio = aspectRatio;
-    out.tiltWarning = aspectRatio < 0.72;
+    this.tiltWarnActive = this.tiltWarnActive ? aspectRatio < 0.75 : aspectRatio < 0.72;
+    out.tiltWarning = this.tiltWarnActive;
     out.inkStrength = meas.inkStrength;
     out.bgLum = meas.bgLum;
     out.bgR = meas.bgR;
@@ -170,6 +173,7 @@ export class GeometryKalmanTracker {
       this.projKCandidate = 0;
       this.projKConfirmStreak = 0;
       this.lowSnrProjStreak = 0;
+      this.tiltWarnActive = false;
       this.initialized = true;
       this.lastTimeMs = timeMs;
       return this.fillOut(meas, meas.aspectRatio);

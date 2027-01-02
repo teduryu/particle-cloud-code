@@ -433,4 +433,47 @@ describe('Phase 1 Synthetic Optical Channel Loopback', () => {
     expect(r0ToR2).toBeGreaterThan(0.6);
     expect(r0ToR2).toBeLessThan(1.5);
   });
+
+  it('applies tiltWarning hysteresis (enter <0.72, exit >=0.75) cleanly in GeometryKalmanTracker', () => {
+    const tracker = new GeometryKalmanTracker();
+    const mk = (ar: number) => ({
+      valid: true,
+      cx: 64,
+      cy: 64,
+      a: 40,
+      b: 40 * ar,
+      phi: 0,
+      aspectRatio: ar,
+      tiltWarning: ar < 0.72,
+      inkStrength: 5.0,
+    });
+    // Start well-framed (AR=0.90) -> tiltWarning false
+    expect(tracker.update(mk(0.90), 100).tiltWarning).toBe(false);
+    // Drop sharply into tilted region (AR=0.62) until smoothed AR < 0.72 -> enters tiltWarning
+    let entered = false;
+    let t = 100;
+    for (let i = 0; i < 6; i++) {
+      t += 33;
+      if (tracker.update(mk(0.62), t).tiltWarning) {
+        entered = true;
+        break;
+      }
+    }
+    expect(entered).toBe(true);
+    // Recover gradually to AR=0.74 -> hysteresis must keep tiltWarning true until smoothed AR >= 0.75
+    t += 33;
+    const mid = tracker.update(mk(0.74), t);
+    expect(mid.aspectRatio).toBeLessThan(0.75);
+    expect(mid.tiltWarning).toBe(true);
+    // Recover cleanly to AR=0.88 -> exits tiltWarning
+    let exited = false;
+    for (let i = 0; i < 6; i++) {
+      t += 33;
+      if (!tracker.update(mk(0.88), t).tiltWarning) {
+        exited = true;
+        break;
+      }
+    }
+    expect(exited).toBe(true);
+  });
 });
