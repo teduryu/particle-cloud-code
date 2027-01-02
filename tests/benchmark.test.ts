@@ -229,9 +229,14 @@ describe('Phase 0 Realistic Optical Channel Benchmark Harness (v4.2 Baseline —
     expect(steep30.meanCenterShiftErrPx).toBeGreaterThan(clean.meanCenterShiftErrPx + 2.0);
     expect(steep35.meanCenterShiftErrPx).toBeGreaterThan(steep30.meanCenterShiftErrPx);
 
-    // Quantify raw BER degradation under glare & warm AWB (target for Phase 2 Tukey + pilot DC removal)
+    // Phase 3 steep-tilt projective homography resilience (30° and 35° perspective tilt)
+    expect(steep30.passRate).toBe(1);
+    expect(steep35.passRate).toBe(1);
+
+    // Phase 2/3 glare & warm AWB resilience: Night Shift maintains clean-level margin and 100% pass rate
     expect(glare.meanRawZoneBer).toBeGreaterThan(clean.meanRawZoneBer);
-    expect(nightShift.meanSoftMargin).toBeLessThan(clean.meanSoftMargin);
+    expect(nightShift.passRate).toBe(1);
+    expect(nightShift.meanSoftMargin).toBeGreaterThan(clean.meanSoftMargin * 0.85);
   }, 60000);
 
   it('measures multi-block 45 B URL TTFD baseline and verifies 0 false accepts under pure noise', async () => {

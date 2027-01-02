@@ -41,6 +41,7 @@ const MAX_IRLS_PTS = 64;
 const irlsWeights = new Float64Array(MAX_IRLS_PTS);
 const irlsSignedErr = new Float64Array(MAX_IRLS_PTS);
 const irlsAbsErr = new Float64Array(MAX_IRLS_PTS);
+const hfCandScratch = new Float64Array(HF_OUT_LEN);
 
 function insertionSortF64(arr: Float64Array, n: number): void {
   for (let i = 1; i < n; i++) {
@@ -330,7 +331,10 @@ export function fitEllipseHalirFlusser(
   const cx = mx + ncx * sc;
   const cy = my + ncy * sc;
 
-  if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(a) || !Number.isFinite(b)) {
+  if (
+    !Number.isFinite(cx) || !Number.isFinite(cy) ||
+    !Number.isFinite(a) || !Number.isFinite(b) || !Number.isFinite(phi)
+  ) {
     return false;
   }
 
@@ -342,6 +346,12 @@ export function fitEllipseHalirFlusser(
   const Dp = D * invSc - 2 * Ap * mx - Bp * my;
   const Ep = E * invSc - Bp * mx - 2 * Cp * my;
   const Fp = F + Ap * mx * mx + Bp * mx * my + Cp * my * my - D * mx * invSc - E * my * invSc;
+  if (
+    !Number.isFinite(Ap) || !Number.isFinite(Bp) || !Number.isFinite(Cp) ||
+    !Number.isFinite(Dp) || !Number.isFinite(Ep) || !Number.isFinite(Fp)
+  ) {
+    return false;
+  }
 
   out[HF_OUT_CX] = cx;
   out[HF_OUT_CY] = cy;
@@ -398,20 +408,20 @@ export function fitEllipseHalirFlusserIrls(
   for (let i = 0; i < n; i++) {
     if (!validMask[i]) continue;
     const rNorm = Math.hypot((xs[i] - bbCx) / bbRx, (ys[i] - bbCy) / bbRy);
-    if (rNorm < 0.72) {
+    if (rNorm < 0.64) {
       irlsWeights[i] = 0.1;
     }
   }
 
   let ok = false;
   for (let iter = 0; iter < 5; iter++) {
-    if (!fitEllipseHalirFlusser(xs, ys, irlsWeights, n, out)) {
+    if (!fitEllipseHalirFlusser(xs, ys, irlsWeights, n, hfCandScratch)) {
       break;
     }
-    const cx = out[HF_OUT_CX];
-    const cy = out[HF_OUT_CY];
-    const a = out[HF_OUT_A];
-    const b = out[HF_OUT_B];
+    const cx = hfCandScratch[HF_OUT_CX];
+    const cy = hfCandScratch[HF_OUT_CY];
+    const a = hfCandScratch[HF_OUT_A];
+    const b = hfCandScratch[HF_OUT_B];
     if (
       cx < 4 || cx > maxSize - 4 ||
       cy < 4 || cy > maxSize - 4 ||
@@ -421,6 +431,7 @@ export function fitEllipseHalirFlusserIrls(
     ) {
       break;
     }
+    out.set(hfCandScratch);
     ok = true;
 
     const A = out[HF_OUT_CONIC_A];

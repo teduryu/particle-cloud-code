@@ -3,12 +3,13 @@
  * Bounded Rolling-Shutter Compensator.
  *
  * - GeometryKalmanTracker: Constant-velocity linear KF on image-space center [cx, cy, vx, vy]
- *   plus damped tracking of semi-axes [a, b], continuous major-axis angle phi (unwrapped so the
- *   minor-axis orientation never flips sign across ±π/2), and projective boost k.
+ *   with damped transition covariance consistency, continuous unwrapped phi (snap on flat->tilted
+ *   transition), GPU polar-frame predict(), and zero-GC preallocated output ellipse.
  * - PhaseWrappedPll: 2-state phase-wrapped PLL [phaseRad, omegaRadPerMs] with innovations
- *   wrapped strictly to [-π, π), completely decoupled from the geometry KF.
- * - RollingShutterCompensator: Bounded prior α_rs ∈ [0, 0.9] with heavy EMA damping for
- *   row-time skew compensation without unconstrained online overfitting.
+ *   wrapped strictly to [-π, π), continuous-time dt-proportional frequency integration,
+ *   NaN sentinel crossing reset, and dip-safe prevSin2 preservation.
+ * - RollingShutterCompensator: Bounded readout-fraction prior α_rs = 0.45 (clamped [0, 0.9],
+ *   max skew 28 ms) for row-time skew compensation without unconstrained online overfitting.
  */
 
 import { OrbEllipse } from './cvPipeline.ts';
@@ -19,6 +20,8 @@ export function wrapPi(rad: number): number {
   if (r < 0) r += 2 * Math.PI;
   return r - Math.PI;
 }
+
+const VEL_DAMP = 0.88;
 
 /**
  * Decoupled linear constant-velocity Kalman tracker for ellipse geometry + projective boost.
@@ -41,10 +44,28 @@ export class GeometryKalmanTracker {
   private a = 48;
   private b = 48;
   private phi = 0;
+  private prevEcc = 0;
 
   // Tracked signed projective boost k along minor axis (-sin(phi), cos(phi))
   private projK = 0;
   private projKConfidence = 0;
+
+  // Preallocated output ellipse (zero-GC hot path)
+  private readonly outEllipse: OrbEllipse = {
+    valid: false,
+    cx: 64,
+    cy: 64,
+    a: 48,
+    b: 48,
+    phi: 0,
+    aspectRatio: 1,
+    tiltWarning: false,
+    inkStrength: 0,
+    bgLum: 220,
+    projK: 0,
+    trueCx: 64,
+    trueCy: 64,
+  };
 
   reset(): void {
     this.initialized = false;
@@ -54,6 +75,7 @@ export class GeometryKalmanTracker {
     this.pPos = 4.0;
     this.pVel = 1.0;
     this.pPosVel = 0.0;
+    this.prevEcc = 0;
     this.projK = 0;
     this.projKConfidence = 0;
   }
@@ -66,9 +88,48 @@ export class GeometryKalmanTracker {
     return this.projKConfidence;
   }
 
+  private fillOut(meas: OrbEllipse, aspectRatio: number): OrbEllipse {
+    const out = this.outEllipse;
+    out.valid = meas.valid;
+    out.cx = this.cx;
+    out.cy = this.cy;
+    out.a = this.a;
+    out.b = this.b;
+    out.phi = this.phi;
+    out.aspectRatio = aspectRatio;
+    out.tiltWarning = aspectRatio < 0.72;
+    out.inkStrength = meas.inkStrength;
+    out.bgLum = meas.bgLum;
+    out.projK = this.projK;
+    out.trueCx = meas.trueCx;
+    out.trueCy = meas.trueCy;
+    return out;
+  }
+
   /**
-   * Update geometry KF with a new raw ellipse measurement.
-   * Returns a smoothed OrbEllipse with continuous phi and tracked projK.
+   * Lightweight constant-velocity prediction for GPU polar frames (5 of 6 frames)
+   * so position tracks handheld tremor and `lastTimeMs` never expires between ROI refreshes.
+   */
+  predict(fallback: OrbEllipse, timeMs: number): OrbEllipse {
+    if (!this.initialized || !fallback.valid) {
+      return fallback;
+    }
+    const dtMs = timeMs - this.lastTimeMs;
+    if (dtMs > 0 && dtMs <= 120) {
+      const dt = dtMs / 1000;
+      this.cx += this.vx * dt;
+      this.cy += this.vy * dt;
+      this.vx *= VEL_DAMP;
+      this.vy *= VEL_DAMP;
+      this.lastTimeMs = timeMs;
+    }
+    const aspectRatio = this.b / Math.max(1, this.a);
+    return this.fillOut(fallback, aspectRatio);
+  }
+
+  /**
+   * Update geometry KF with a new raw 128×128 ROI ellipse measurement.
+   * Returns a borrowed preallocated OrbEllipse with continuous phi and tracked projK.
    */
   update(meas: OrbEllipse, timeMs: number): OrbEllipse {
     if (!meas.valid) return meas;
@@ -76,7 +137,8 @@ export class GeometryKalmanTracker {
     const dtMs = this.initialized ? timeMs - this.lastTimeMs : 0;
     const jumpDist = this.initialized ? Math.hypot(meas.cx - this.cx, meas.cy - this.cy) : 0;
 
-    if (!this.initialized || dtMs <= 0 || dtMs > 300 || jumpDist > 28) {
+    // Hard reset only on initial frame, long dropout (>750 ms), or extreme scene jump (>45 px)
+    if (!this.initialized || dtMs <= 0 || dtMs > 750 || jumpDist > 45) {
       this.cx = meas.cx;
       this.cy = meas.cy;
       this.vx = 0;
@@ -87,32 +149,43 @@ export class GeometryKalmanTracker {
       this.a = meas.a;
       this.b = meas.b;
       this.phi = ((meas.phi % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+      this.prevEcc = 1 - Math.min(1, this.b / Math.max(1, this.a));
       this.projK = 0;
       this.projKConfidence = 0;
       this.initialized = true;
       this.lastTimeMs = timeMs;
-      return {
-        ...meas,
-        phi: this.phi,
-        projK: this.projK,
-      };
+      return this.fillOut(meas, meas.aspectRatio);
     }
 
-    const dt = Math.max(0.005, Math.min(0.2, dtMs / 1000));
+    // Moderate handheld pan jump (28..45 px): re-center position without wiping locked projK
+    if (jumpDist > 28) {
+      this.cx = meas.cx;
+      this.cy = meas.cy;
+      this.vx = 0;
+      this.vy = 0;
+      this.pPos = 4.0;
+      this.pVel = 1.0;
+      this.pPosVel = 0.0;
+      this.lastTimeMs = timeMs;
+      const aspectRatio = this.b / Math.max(1, this.a);
+      return this.fillOut(meas, aspectRatio);
+    }
+
+    const dt = Math.max(0.005, Math.min(0.25, dtMs / 1000));
     this.lastTimeMs = timeMs;
 
-    // 1. Predict constant-velocity center
+    // 1. Predict constant-velocity center with consistent damped transition F = [[1, dt], [0, d]]
     const predCx = this.cx + this.vx * dt;
     const predCy = this.cy + this.vy * dt;
+    const predVx = this.vx * VEL_DAMP;
+    const predVy = this.vy * VEL_DAMP;
 
-    // Process noise (tuned for handheld tremor ~2-6 px at 30fps)
     const qPos = 18.0 * dt * dt;
     const qVel = 140.0 * dt;
     const p00 = this.pPos + 2 * dt * this.pPosVel + dt * dt * this.pVel + qPos;
-    const p01 = this.pPosVel + dt * this.pVel;
-    const p11 = this.pVel + qVel;
+    const p01 = VEL_DAMP * (this.pPosVel + dt * this.pVel);
+    const p11 = VEL_DAMP * VEL_DAMP * this.pVel + qVel;
 
-    // Measurement noise (lower when orb is clean, slightly higher when heavily tilted)
     const rMeas = meas.aspectRatio < 0.85 ? 2.2 : 1.4;
     const sInv = 1 / (p00 + rMeas);
     const k0 = p00 * sInv;
@@ -122,8 +195,8 @@ export class GeometryKalmanTracker {
     const innovY = meas.cy - predCy;
     this.cx = predCx + k0 * innovX;
     this.cy = predCy + k0 * innovY;
-    this.vx = (this.vx + k1 * innovX) * 0.88; // gentle velocity damping
-    this.vy = (this.vy + k1 * innovY) * 0.88;
+    this.vx = predVx + k1 * innovX;
+    this.vy = predVy + k1 * innovY;
 
     this.pPos = (1 - k0) * p00;
     this.pPosVel = (1 - k0) * p01;
@@ -143,9 +216,14 @@ export class GeometryKalmanTracker {
       candPhi += Math.PI;
     }
     const ecc = 1 - Math.min(1, this.b / Math.max(1, this.a));
-    // Faster angle tracking when ellipse is clearly eccentric, softer when nearly circular
-    const phiAlpha = ecc > 0.06 ? 0.42 : 0.15;
-    this.phi = (((this.phi + phiAlpha * wrapPi(candPhi - this.phi)) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+    if (this.prevEcc <= 0.06 && ecc > 0.06 && this.projKConfidence < 0.5) {
+      // Flat -> tilted transition: snap directly to true tilt axis instead of blending from noise
+      this.phi = ((candPhi % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+    } else {
+      const phiAlpha = ecc > 0.06 ? 0.42 : 0.15;
+      this.phi = (((this.phi + phiAlpha * wrapPi(candPhi - this.phi)) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+    }
+    this.prevEcc = ecc;
 
     // Gently decay projK toward 0 if ellipse becomes nearly circular (flat fronto-parallel view)
     const maxPhysK = Math.min(0.45, Math.sqrt(Math.max(0, 1 - (this.b / Math.max(1, this.a)) ** 2)) * 0.85 + 0.06);
@@ -154,17 +232,7 @@ export class GeometryKalmanTracker {
     }
 
     const aspectRatio = this.b / Math.max(1, this.a);
-    return {
-      ...meas,
-      cx: this.cx,
-      cy: this.cy,
-      a: this.a,
-      b: this.b,
-      phi: this.phi,
-      aspectRatio,
-      tiltWarning: aspectRatio < 0.72,
-      projK: this.projK,
-    };
+    return this.fillOut(meas, aspectRatio);
   }
 
   /**
@@ -196,6 +264,7 @@ export class PhaseWrappedPll {
   private readonly omega0: number;
   private readonly minOmega: number;
   private readonly maxOmega: number;
+  private readonly maxDeltaOmega: number;
   private readonly refractoryMs: number;
 
   private initialized = false;
@@ -203,13 +272,15 @@ export class PhaseWrappedPll {
   private lastSlotFireMs = -1e9;
   private phaseRad = 0;
   private omegaRadPerMs: number;
-  private prevSin2 = 0;
+  private prevSin2 = NaN; // NaN sentinel prevents spurious trigger after resetCrossing()
+  private dipFrames = 0;
 
   constructor(slotDurationMs: number) {
     this.omega0 = Math.PI / slotDurationMs; // π rad per slot (2π per 2*slotMs period)
     this.omegaRadPerMs = this.omega0;
     this.minOmega = this.omega0 * 0.96;
     this.maxOmega = this.omega0 * 1.04;
+    this.maxDeltaOmega = this.omega0 * 0.004;
     this.refractoryMs = slotDurationMs * 0.72;
   }
 
@@ -219,16 +290,18 @@ export class PhaseWrappedPll {
     this.lastSlotFireMs = -1e9;
     this.phaseRad = 0;
     this.omegaRadPerMs = this.omega0;
-    this.prevSin2 = 0;
+    this.prevSin2 = NaN;
+    this.dipFrames = 0;
   }
 
   resetCrossing(): void {
-    this.prevSin2 = 0;
+    this.prevSin2 = NaN;
+    this.dipFrames = 0;
   }
 
   /**
    * Step the phase-wrapped PLL with the current sliding-window complex DFT observation.
-   * Returns { slotFired, alpha } where alpha in [0, 1] is the sub-frame interpolation factor.
+   * Writes [slotFired ? 1 : 0, alpha] into `outPair`.
    */
   step(
     timeMs: number,
@@ -264,11 +337,13 @@ export class PhaseWrappedPll {
       // Phase-wrapped innovation strictly in [-π, π)
       const err = wrapPi(obsPhase - predPhase);
       const gainP = pllMag > minPllMag * 2.0 ? 0.55 : 0.35;
-      const gainW = 0.015;
+      // Continuous-time integral gain proportional to dtMs (frame-rate invariant across 24–60 fps)
+      const ki = 3e-7;
+      const dOmega = Math.max(-this.maxDeltaOmega, Math.min(this.maxDeltaOmega, ki * err * dtMs));
       this.phaseRad = wrapPi(predPhase + gainP * err);
       this.omegaRadPerMs = Math.max(
         this.minOmega,
-        Math.min(this.maxOmega, this.omegaRadPerMs + (gainW * err) / dtMs)
+        Math.min(this.maxOmega, this.omegaRadPerMs + dOmega)
       );
     } else {
       // Coast on frequency estimate during brief signal dips
@@ -279,20 +354,30 @@ export class PhaseWrappedPll {
     let slotFired = false;
     let alpha = 0.5;
 
-    if (
-      pllCount >= 6 &&
-      pllMag > minPllMag &&
-      this.prevSin2 <= 0 &&
-      currSin2 > 0 &&
-      timeMs - this.lastSlotFireMs >= this.refractoryMs
-    ) {
-      slotFired = true;
-      this.lastSlotFireMs = timeMs;
-      const span = currSin2 - this.prevSin2;
-      alpha = span > 1e-12 ? Math.max(0, Math.min(1, -this.prevSin2 / span)) : 0.5;
+    if (pllMag > minPllMag) {
+      this.dipFrames = 0;
+      if (
+        Number.isFinite(this.prevSin2) &&
+        pllCount >= 6 &&
+        this.prevSin2 <= 0 &&
+        currSin2 > 0 &&
+        timeMs - this.lastSlotFireMs >= this.refractoryMs
+      ) {
+        slotFired = true;
+        this.lastSlotFireMs = timeMs;
+        const span = currSin2 - this.prevSin2;
+        alpha = span > 1e-12 ? Math.max(0, Math.min(1, -this.prevSin2 / span)) : 0.5;
+      }
+      this.prevSin2 = currSin2;
+    } else {
+      // Preserve prevSin2 across a 1-frame dip at a zero-crossing; invalidate on >=2 dipped frames
+      // so signal recovery mid-slot cannot trigger a late/off-phase slot.
+      this.dipFrames++;
+      if (this.dipFrames >= 2) {
+        this.prevSin2 = NaN;
+      }
     }
 
-    this.prevSin2 = currSin2;
     outPair[0] = slotFired ? 1 : 0;
     outPair[1] = alpha;
     return slotFired;
@@ -301,17 +386,16 @@ export class PhaseWrappedPll {
 
 /**
  * Bounded Rolling-Shutter Skew Compensator.
- * Maintains a heavily damped, bounded readout-fraction prior α_rs ∈ [0, 0.9]
- * (representing rollingShutterMs / framePeriodMs) so top-to-bottom CMOS scan skew
- * is compensated per angular bin without unstable online overfitting.
+ * Uses a fixed bounded readout-fraction prior α_rs = 0.45 (clamped to [0, 0.9], max 28 ms)
+ * scaled by smoothed frame period so top-to-bottom CMOS scan skew is compensated per angular
+ * bin without unstable online overfitting (online gradient adaptation deferred to Phase 4 outer pilots).
  */
 export class RollingShutterCompensator {
-  private alphaRs = 0.45; // Default bounded prior (~15 ms at 30 fps)
+  private readonly alphaRs = 0.45; // Bounded prior (~15 ms at 30 fps, ~7.5 ms at 60 fps)
   private frameDtEmaMs = 33.33;
   private lastTimeMs = -Infinity;
 
   reset(): void {
-    this.alphaRs = 0.45;
     this.frameDtEmaMs = 33.33;
     this.lastTimeMs = -Infinity;
   }
@@ -327,22 +411,9 @@ export class RollingShutterCompensator {
   }
 
   /**
-   * Gently update bounded α_rs ∈ [0, 0.9] from an observed vertical readout skew estimate (in ms).
-   */
-  updateEstimate(measuredSkewMs: number): void {
-    if (!Number.isFinite(measuredSkewMs)) return;
-    const rawAlpha = Math.max(0, Math.min(0.9, measuredSkewMs / Math.max(10, this.frameDtEmaMs)));
-    this.alphaRs = 0.94 * this.alphaRs + 0.06 * rawAlpha;
-  }
-
-  /**
    * Current bounded rolling-shutter readout duration across the ROI height in ms (clamped [0, 28 ms]).
    */
   getSkewMs(): number {
     return Math.max(0, Math.min(28, this.alphaRs * this.frameDtEmaMs));
-  }
-
-  getAlphaRs(): number {
-    return this.alphaRs;
   }
 }

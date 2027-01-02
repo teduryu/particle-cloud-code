@@ -5,12 +5,14 @@ import { AssemblerStatus, CarouselAssembler } from '../core/protocol.ts';
 import {
   DATA_ZONE_LIST,
   PILOT_ANGLES_DEG,
+  PILOT_RING_INDEX,
   RING_SPECS,
   sampleZoneIndex,
   TOTAL_ZONES,
   wrapAngle,
 } from '../core/zones.ts';
 import {
+  composeProjectiveBoost,
   fitEllipseHalirFlusserIrls,
   HF_OUT_A,
   HF_OUT_B,
@@ -460,6 +462,7 @@ export class ParticleCloudDecoder {
   private readonly rsComp = new RollingShutterCompensator();
   private readonly pllStepOut = new Float32Array(2);
   private readonly trueCtrOut = new Float64Array(2);
+  private readonly pilotEvalOut = new Float64Array(4); // [bestShift, bestAbsDot, snr, sumSq]
   private readonly projGridEma = new Float32Array(PROJ_GRID_DELTAS.length);
 
   // Preallocated 3-ring temporal accumulation scratch (enables Stage-B projective search across rings)
@@ -802,28 +805,56 @@ export class ParticleCloudDecoder {
     }
   }
 
-  private poolBinsToZonesZeroGc(theta0Rad: number): void {
+  private poolBinsToZonesZeroGc(
+    theta0Rad: number,
+    deltaK = 0,
+    cosPhi = 1,
+    sinPhi = 0
+  ): void {
     this.zoneDiffs.fill(0);
     this.zoneWeightSums.fill(0);
     this.zoneTotalBins.fill(0);
 
+    const hasResidualProj = Math.abs(deltaK) >= 0.04;
+    const s1k2 = hasResidualProj ? Math.sqrt(Math.max(1e-6, 1 - deltaK * deltaK)) : 1.0;
+    const binScale = PILOT_BINS / (2 * Math.PI);
+
     for (let rIdx = 0; rIdx < 3; rIdx++) {
       const spec = RING_SPECS[rIdx];
       const rMid = 0.5 * (spec.rMin + spec.rMax);
-      const bins = this.dataRingDiffs[rIdx];
-      const bWeights = this.dataRingWeights[rIdx];
       for (let bin = 0; bin < PILOT_BINS; bin++) {
         const theta = ((bin + 0.5) / PILOT_BINS) * 2 * Math.PI;
         const u = rMid * Math.cos(theta);
         const v = rMid * Math.sin(theta);
         const zIdx = sampleZoneIndex(u, v, theta0Rad, 0.14);
-        if (zIdx >= 0) {
-          this.zoneTotalBins[zIdx] += 1;
-          const w = bWeights[bin];
-          if (w > 0) {
-            this.zoneDiffs[zIdx] += bins[bin] * w;
-            this.zoneWeightSums[zIdx] += w;
-          }
+        if (zIdx < 0) continue;
+
+        this.zoneTotalBins[zIdx] += 1;
+
+        let srcRing = rIdx;
+        let srcBin = bin;
+        if (hasResidualProj) {
+          const uD = cosPhi * u + sinPhi * v;
+          const vD = -sinPhi * u + cosPhi * v;
+          const invDen = 1 / Math.max(0.2, 1 - deltaK * vD);
+          const xe = s1k2 * uD * invDen;
+          const ye = (vD - deltaK) * invDen;
+          const uW = cosPhi * xe - sinPhi * ye;
+          const vW = sinPhi * xe + cosPhi * ye;
+          const rW = Math.hypot(uW, vW);
+          if (rW < 0.38) srcRing = 0;
+          else if (rW >= 0.38 && rW < 0.68) srcRing = 1;
+          else if (rW >= 0.68 && rW <= 0.96) srcRing = 2;
+          else continue;
+          let angW = Math.atan2(vW, uW);
+          if (angW < 0) angW += 2 * Math.PI;
+          srcBin = Math.floor(angW * binScale) % PILOT_BINS;
+        }
+
+        const w = this.dataRingWeights[srcRing][srcBin];
+        if (w > 0) {
+          this.zoneDiffs[zIdx] += this.dataRingDiffs[srcRing][srcBin] * w;
+          this.zoneWeightSums[zIdx] += w;
         }
       }
     }
@@ -913,34 +944,38 @@ export class ParticleCloudDecoder {
       };
     }
 
+    const appliedK = Number.isFinite(ellipse.projK) ? ellipse.projK! : 0;
+    const trackedEllipse = this.geomTracker.predict(ellipse, timeMs);
+    trackedEllipse.projK = appliedK;
     const frame = this.allocFrameSlot(timeMs);
     this.unpackPolarFrameRobust(polarRgba, frame);
-    return this.processBufferedFrame(ellipse, timeMs);
+    return this.processBufferedFrame(trackedEllipse, timeMs);
   }
 
   /**
-   * Evaluate glare-masked circular pilot cross-correlation for a candidate residual projective boost Δk.
-   * Writes 72 shift scores into `outDots` and returns peak quality = bestAbsDot * snr.
+   * Zero-GC glare-masked circular pilot cross-correlation for a candidate residual projective boost Δk.
+   * Writes 72 shift scores into `outDots` and [bestShift, bestAbsDot, snr, sumSq] into `this.pilotEvalOut`.
    */
   private evalPilotForDeltaK(
     deltaK: number,
     cosPhi: number,
     sinPhi: number,
     outDots: Float32Array
-  ): { bestShift: number; bestAbsDot: number; snr: number; sumSq: number } {
+  ): void {
     let diffSrc: Float32Array;
     let validSrc: Float32Array;
     let validCount = 0;
 
     if (Math.abs(deltaK) < 1e-4) {
-      diffSrc = this.pilotDiffAll[1];
-      validSrc = this.pilotValidAll[1];
+      diffSrc = this.pilotDiffAll[PILOT_RING_INDEX];
+      validSrc = this.pilotValidAll[PILOT_RING_INDEX];
       for (let i = 0; i < PILOT_BINS; i++) {
         if (validSrc[i] > 0) validCount++;
       }
     } else {
       const s1k2 = Math.sqrt(Math.max(1e-6, 1 - deltaK * deltaK));
-      const rP = 0.53; // Ring 1 midpoint
+      const pilotSpec = RING_SPECS[PILOT_RING_INDEX];
+      const rP = 0.5 * (pilotSpec.rMin + pilotSpec.rMax);
       const binScale = PILOT_BINS / (2 * Math.PI);
       diffSrc = this.warpedPilotDiff;
       validSrc = this.warpedPilotW;
@@ -971,6 +1006,7 @@ export class ParticleCloudDecoder {
         }
         let angW = Math.atan2(vW, uW);
         if (angW < 0) angW += 2 * Math.PI;
+        // Nearest-bin lookup (avoids low-pass noise attenuation that would bias SNR against deltaK=0)
         const binW = Math.floor(angW * binScale) % PILOT_BINS;
         const w = this.pilotValidAll[rIdx][binW];
         if (w > 0) {
@@ -1035,7 +1071,10 @@ export class ParticleCloudDecoder {
 
     const rms = Math.sqrt(sumSq / PILOT_BINS) + 1e-6;
     const snr = bestAbsDot / rms;
-    return { bestShift, bestAbsDot, snr, sumSq };
+    this.pilotEvalOut[0] = bestShift;
+    this.pilotEvalOut[1] = bestAbsDot;
+    this.pilotEvalOut[2] = snr;
+    this.pilotEvalOut[3] = sumSq;
   }
 
   private async processBufferedFrame(ellipse: OrbEllipse, timeMs: number): Promise<FrameTelemetry> {
@@ -1053,20 +1092,30 @@ export class ParticleCloudDecoder {
     const edgeGuard = Math.min(8, halfSlot * 0.08);
     const rsSkewMs = this.rsComp.getSkewMs();
 
-    // Precompute per-bin vertical ROI offset yFrac ∈ [-0.5, +0.5] for bounded rolling-shutter compensation
+    // Precompute per-bin vertical ROI offset yFrac ∈ [-0.5, +0.5] with projective foreshortening
     const cosPhi = Math.cos(ellipse.phi);
     const sinPhi = Math.sin(ellipse.phi);
-    const m01 = cosPhi * sinPhi * (ellipse.a - ellipse.b);
-    const m11 = sinPhi * sinPhi * ellipse.a + cosPhi * cosPhi * ellipse.b;
+    const appliedK = Math.max(-0.5, Math.min(0.5, Number.isFinite(ellipse.projK) ? ellipse.projK! : 0));
+    const hasAppliedProj = Math.abs(appliedK) > 1e-4;
+    const s1k2App = hasAppliedProj ? Math.sqrt(Math.max(1e-6, 1 - appliedK * appliedK)) : 1.0;
     const invRoi = 1 / ROI_SIZE;
     for (let r = 0; r < 3; r++) {
-      const rMid = r === 0 ? 0.22 : 0.5 * (RING_SPECS[r].rMin + RING_SPECS[r].rMax);
+      const rMid = 0.5 * (RING_SPECS[r].rMin + RING_SPECS[r].rMax);
       const yOut = this.binYFrac[r];
       for (let bin = 0; bin < PILOT_BINS; bin++) {
         const theta = ((bin + 0.5) / PILOT_BINS) * 2 * Math.PI;
         const u = rMid * Math.cos(theta);
         const v = rMid * Math.sin(theta);
-        const yPx = ellipse.cy + m01 * u + m11 * v;
+        const uD = cosPhi * u + sinPhi * v;
+        const vD = -sinPhi * u + cosPhi * v;
+        let xe = uD;
+        let ye = vD;
+        if (hasAppliedProj) {
+          const invDen = 1 / Math.max(0.2, 1 - appliedK * vD);
+          xe = s1k2App * uD * invDen;
+          ye = (vD - appliedK) * invDen;
+        }
+        const yPx = ellipse.cy + sinPhi * ellipse.a * xe + cosPhi * ellipse.b * ye;
         yOut[bin] = Math.max(-0.5, Math.min(0.5, yPx * invRoi - 0.5));
       }
       this.q0All[r].fill(0);
@@ -1176,7 +1225,6 @@ export class ParticleCloudDecoder {
     this.pilotDiff.set(this.pilotDiffAll[1]);
 
     // Stage B: Hybrid Projective Boost Search (resolves 2-fold tilt-sign duality + vanishing line)
-    const appliedK = ellipse.projK ?? 0;
     let bestDeltaK = 0;
     let sumSq = 0;
 
@@ -1187,26 +1235,29 @@ export class ParticleCloudDecoder {
 
     if (maxPhysK >= 0.05) {
       if (this.geomTracker.getProjKConfidence() < 0.5) {
-        // Acquisition sweep over physically plausible residual boosts with EMA smoothing
+        // Acquisition sweep over physically plausible total projective boosts with EMA smoothing
         let bestGridIdx = 6; // deltaK = 0
         let bestGridScore = -1;
         let bestSnrForLock = 0;
         for (let g = 0; g < PROJ_GRID_DELTAS.length; g++) {
           const dk = PROJ_GRID_DELTAS[g];
-          if (Math.abs(dk) > maxPhysK) continue;
-          const ev = this.evalPilotForDeltaK(dk, cosPhi, sinPhi, this.candDots);
-          const qScore = ev.bestAbsDot * ev.snr;
+          if (Math.abs(composeProjectiveBoost(appliedK, dk)) > maxPhysK) continue;
+          this.evalPilotForDeltaK(dk, cosPhi, sinPhi, this.candDots);
+          const evAbsDot = this.pilotEvalOut[1];
+          const evSnr = this.pilotEvalOut[2];
+          const qScore = evAbsDot * evSnr;
           this.projGridEma[g] = 0.72 * this.projGridEma[g] + 0.28 * qScore;
           if (this.projGridEma[g] > bestGridScore) {
             bestGridScore = this.projGridEma[g];
             bestGridIdx = g;
-            bestSnrForLock = ev.snr;
+            bestSnrForLock = evSnr;
           }
         }
         bestDeltaK = PROJ_GRID_DELTAS[bestGridIdx];
-        const finalEv = this.evalPilotForDeltaK(bestDeltaK, cosPhi, sinPhi, this.rawDots);
-        sumSq = finalEv.sumSq;
-        if (bestSnrForLock > 1.55 && finalEv.bestAbsDot > 0.015) {
+        this.evalPilotForDeltaK(bestDeltaK, cosPhi, sinPhi, this.rawDots);
+        const finalAbsDot = this.pilotEvalOut[1];
+        sumSq = this.pilotEvalOut[3];
+        if (bestSnrForLock > 1.55 && finalAbsDot > 0.015) {
           const prevConf = this.geomTracker.getProjKConfidence();
           const lockedK = this.geomTracker.updateProjK(appliedK, bestDeltaK, bestSnrForLock);
           ellipse.projK = lockedK;
@@ -1221,24 +1272,27 @@ export class ParticleCloudDecoder {
         let bestSnr = 0;
         for (let g = 0; g < PROJ_REFINE_DELTAS.length; g++) {
           const dk = PROJ_REFINE_DELTAS[g];
-          const ev = this.evalPilotForDeltaK(dk, cosPhi, sinPhi, this.candDots);
+          if (dk !== 0 && Math.abs(composeProjectiveBoost(appliedK, dk)) > maxPhysK) continue;
+          this.evalPilotForDeltaK(dk, cosPhi, sinPhi, this.candDots);
+          const evAbsDot = this.pilotEvalOut[1];
+          const evSnr = this.pilotEvalOut[2];
           // Slight preference for dk=0 to avoid jitter
-          const score = ev.bestAbsDot * ev.snr * (dk === 0 ? 1.03 : 1.0);
+          const score = evAbsDot * evSnr * (dk === 0 ? 1.03 : 1.0);
           if (score > bestScore) {
             bestScore = score;
             bestDeltaK = dk;
-            bestSnr = ev.snr;
+            bestSnr = evSnr;
           }
         }
-        const finalEv = this.evalPilotForDeltaK(bestDeltaK, cosPhi, sinPhi, this.rawDots);
-        sumSq = finalEv.sumSq;
+        this.evalPilotForDeltaK(bestDeltaK, cosPhi, sinPhi, this.rawDots);
+        sumSq = this.pilotEvalOut[3];
         if (bestDeltaK !== 0 && bestSnr > 1.65) {
           ellipse.projK = this.geomTracker.updateProjK(appliedK, bestDeltaK, bestSnr);
         }
       }
     } else {
-      const finalEv = this.evalPilotForDeltaK(0, cosPhi, sinPhi, this.rawDots);
-      sumSq = finalEv.sumSq;
+      this.evalPilotForDeltaK(0, cosPhi, sinPhi, this.rawDots);
+      sumSq = this.pilotEvalOut[3];
     }
 
     // Update true projected center (u=0, v=0) on telemetry
@@ -1283,7 +1337,7 @@ export class ParticleCloudDecoder {
       for (let i = 0; i < PILOT_BINS; i++) {
         if (f1W[i] > 0 && f2W[i] > 0) {
           dst[i] = f1[i] / f1W[i] - f2[i] / f2W[i];
-          dstW[i] = Math.min(f1W[i] / q1c, f2W[i] / q0c);
+          dstW[i] = Math.min(1, Math.min(f1W[i] / q1c, f2W[i] / q0c));
         } else {
           dst[i] = 0;
           dstW[i] = 0;
@@ -1291,7 +1345,7 @@ export class ParticleCloudDecoder {
       }
     }
 
-    this.poolBinsToZonesZeroGc(candidateTheta);
+    this.poolBinsToZonesZeroGc(candidateTheta, bestDeltaK, cosPhi, sinPhi);
 
     // 2.5 Hz Complex DFT observation over sliding 2*slotMs window (zero-GC circular buffer)
     const signedDot = this.rawDots[bestShift];

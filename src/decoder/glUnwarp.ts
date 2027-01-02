@@ -377,7 +377,7 @@ export class GpuPolarUnwarper {
       ellipse.b * invRoi
     );
     gl.uniform1f(this.uniforms.uPhi, ellipse.phi);
-    gl.uniform1f(this.uniforms.uProjK, ellipse.projK ?? 0);
+    gl.uniform1f(this.uniforms.uProjK, Number.isFinite(ellipse.projK) ? ellipse.projK! : 0);
     gl.uniform1f(this.uniforms.uIsDarkBg, isDarkBg);
 
     gl.drawArrays(gl.TRIANGLES, 0, 3);
